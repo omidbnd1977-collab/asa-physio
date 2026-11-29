@@ -34,6 +34,8 @@ def _insert_patient_phone(phone: str = "09121112233") -> int:
             "national_id": f"49{phone[-8:]}",
             "birth_date": "1991-07-25",
             "birth_jalali": "1370/05/03",
+            # Consent so allowlist/sink paths are exercised; gate stays real (no mock).
+            "sms_service_consent": 1,
             "created_at": now,
             "updated_at": now,
         },
