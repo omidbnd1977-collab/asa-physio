@@ -137,6 +137,7 @@ class PatientRegisterIn(BaseModel):
     national_id: str = Field(min_length=8, max_length=14)
     birth_date: str = Field(min_length=6, max_length=12)  # Jalali y/m/d
     phone: str = Field(min_length=10, max_length=20)
+    sms_service_consent: bool = False
     mri_link: str = Field(default="", max_length=500)
     ortho_doctor: str = Field(default="", max_length=80)
     website: str = Field(default="", max_length=100)  # honeypot
@@ -349,6 +350,7 @@ class SmsInboundIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     phone: str = Field(min_length=5, max_length=20)
     body: str = Field(default="", max_length=300)
+    provider_msg_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("phone")
     @classmethod
@@ -359,6 +361,60 @@ class SmsInboundIn(BaseModel):
     @classmethod
     def _b(cls, v: str) -> str:
         return clean_text(v, max_len=300)
+
+    @field_validator("provider_msg_id")
+    @classmethod
+    def _pmid(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = clean_text(v, max_len=64)
+        return v or None
+
+
+class SmsIrDivertIn(BaseModel):
+    """SMS.ir «انتقال دریافتی‌ها به URL» query/form fields (aliases allowed).
+
+    Official SMS.ir placeholders: ``from=$FROM$``, ``to=$TO$``, ``text=$TEXT$``,
+    ``date=$DATETIME$``. Legacy aliases (``mobile`` / ``messageText`` / …) remain.
+    """
+
+    model_config = ConfigDict(
+        extra="ignore",
+        str_strip_whitespace=True,
+        populate_by_name=True,
+    )
+
+    mobile: str | None = Field(default=None, max_length=20)
+    Mobile: str | None = Field(default=None, max_length=20)
+    phone: str | None = Field(default=None, max_length=20)
+    # Official divert key is ``from`` (Python keyword → attribute ``from_``).
+    from_: str | None = Field(default=None, alias="from", max_length=20)
+    messageText: str | None = Field(default=None, max_length=300)
+    MessageText: str | None = Field(default=None, max_length=300)
+    message: str | None = Field(default=None, max_length=300)
+    body: str | None = Field(default=None, max_length=300)
+    text: str | None = Field(default=None, max_length=300)
+    # Optional official keys; not required for attendance matching.
+    to: str | None = Field(default=None, max_length=20)
+    date: str | None = Field(default=None, max_length=40)
+    receiveReturnId: str | None = Field(default=None, max_length=64)
+    ReceiveReturnId: str | None = Field(default=None, max_length=64)
+    provider_msg_id: str | None = Field(default=None, max_length=64)
+
+    def resolved_phone(self) -> str:
+        raw = self.mobile or self.Mobile or self.phone or self.from_ or ""
+        return BookingIn._phone(raw)
+
+    def resolved_body(self) -> str:
+        raw = self.messageText or self.MessageText or self.message or self.body or self.text or ""
+        return clean_text(raw, max_len=300)
+
+    def resolved_provider_msg_id(self) -> str | None:
+        raw = self.receiveReturnId or self.ReceiveReturnId or self.provider_msg_id
+        if raw is None:
+            return None
+        v = clean_text(str(raw), max_len=64)
+        return v or None
 
 
 # ==========================================================================

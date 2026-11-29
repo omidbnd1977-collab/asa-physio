@@ -729,7 +729,7 @@ class TestProductionConfigSmsIr:
 class TestSmsIrVerifyTemplates:
     """Issue #27 — four panel templates via Verify API (HTTP mocked only)."""
 
-    def _patient_and_appt(self, *, phone: str = "09121110001"):
+    def _patient_and_appt(self, *, phone: str = "09121110001", sms_service_consent: int = 1):
         from api import scheduling
         from api.jalali import to_jalali_str
         from tests.test_portal import nid, tomorrow
@@ -744,6 +744,7 @@ class TestSmsIrVerifyTemplates:
                 "birth_date": "1991-07-25",
                 "birth_jalali": "1370/05/03",
                 "phone": phone,
+                "sms_service_consent": sms_service_consent,
             },
         )
         appt = scheduling.allocate(pid, tomorrow(), "16:00")
@@ -869,6 +870,7 @@ class TestSmsIrVerifyTemplates:
                 "birth_date": "1991-07-25",
                 "birth_jalali": "1370/05/03",
                 "phone": "09123334455",
+                "sms_service_consent": 1,
             },
         )
         mid, ok = sms.send_now(
@@ -925,3 +927,84 @@ class TestSmsIrVerifyTemplates:
         )[0]
         assert row["provider"] == "file"
         assert row["status"] == "logged"
+
+    def test_patient_sms_without_consent_is_suppressed(self, monkeypatch, tmp_path):
+        """Consent gate must suppress queue/deliver; do not mock the gate away."""
+        from tests.test_portal import nid
+
+        pid, appt, _ = self._patient_and_appt(phone="09121110003", sms_service_consent=0)
+        monkeypatch.setattr(settings, "SMS_PROVIDER", "smsir")
+        monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
+        monkeypatch.setattr(settings, "SMS_SENDER", "300000000000")
+        monkeypatch.setattr(settings, "SMS_FILE", tmp_path / "sms-out.txt")
+        calls: list[str] = []
+
+        def fake_post(url, **kwargs):
+            calls.append(url)
+            return _smsir_verify_ok()
+
+        monkeypatch.setattr(sms.httpx, "post", fake_post)
+
+        mid, ok = sms.send_now(
+            "09121110003",
+            sms.body_confirm("بیمار ساختگی", "x"),
+            "confirm_request",
+            patient_id=pid,
+            appointment_id=appt["id"],
+        )
+        assert ok is False and mid == 0
+        assert calls == []
+        assert (
+            repo.count(
+                SYSTEM,
+                "sms_messages",
+                where="patient_id = ?",
+                params=[pid],
+            )
+            == 0
+        )
+
+        # Legacy pending row must be failed (not retried, not logged as delivered).
+        orphan = repo.insert(
+            SYSTEM,
+            "sms_messages",
+            {
+                "patient_id": pid,
+                "appointment_id": appt["id"],
+                "phone": "09121110003",
+                "kind": "booked",
+                "body": "legacy",
+                "provider": "smsir",
+                "status": "pending",
+            },
+        )
+        assert sms.deliver(orphan) is False
+        row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[orphan], limit=1)[0]
+        assert row["status"] == "failed"
+        assert "suppressed: no recorded service SMS consent" in row["last_error"]
+        assert calls == []
+        # Ensure a different consented patient still reaches the local sink path.
+        other = repo.insert(
+            SYSTEM,
+            "patients",
+            {
+                "public_id": "patverify003",
+                "full_name": "بیمار دیگر",
+                "national_id": nid(48837094),
+                "birth_date": "1991-07-25",
+                "birth_jalali": "1370/05/03",
+                "phone": "09121110004",
+                "sms_service_consent": 1,
+            },
+        )
+        mid2, ok2 = sms.send_now(
+            "09121110004",
+            sms.body_registered("بیمار دیگر"),
+            "registered",
+            patient_id=other,
+        )
+        assert ok2 is False and mid2
+        sunk = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid2], limit=1)[0]
+        assert sunk["provider"] == "file"
+        assert sunk["status"] == "logged"
+        assert calls == []

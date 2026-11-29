@@ -138,7 +138,10 @@ def _send_kavenegar(phone: str, body: str) -> None:
 
 
 def normalize_mobile(phone: str) -> str:
-    """Normalize Iranian mobiles to ``09xxxxxxxxx`` for SMS.ir bulk payloads."""
+    """Normalize Iranian mobiles to ``09xxxxxxxxx`` for SMS.ir bulk/inbound payloads.
+
+    SMS.ir receive payloads often send ``912…`` (10 digits, no leading zero).
+    """
     p = phone.strip().replace(" ", "").replace("-", "")
     if p.startswith("+98"):
         p = "0" + p[3:]
@@ -146,6 +149,8 @@ def normalize_mobile(phone: str) -> str:
         p = "0" + p[4:]
     elif p.startswith("98") and len(p) >= 12:
         p = "0" + p[2:]
+    elif p.startswith("9") and len(p) == 10 and p.isdigit():
+        p = "0" + p
     return p
 
 
@@ -554,6 +559,11 @@ def dispatch(phone: str, body: str, *, kind: str) -> None:
 # --------------------------------------------------------------------------
 # queue
 # --------------------------------------------------------------------------
+def _patient_has_service_sms_consent(patient_id: int) -> bool:
+    rows = repo.select(SYSTEM, "patients", where="id = ?", params=[patient_id], limit=1)
+    return bool(rows and rows[0].get("sms_service_consent", 0))
+
+
 def queue(
     phone: str,
     body: str,
@@ -562,6 +572,9 @@ def queue(
     patient_id: int | None = None,
     appointment_id: int | None = None,
 ) -> int:
+    # Patient-facing SMS is opt-in only. Admin notifications have no patient_id.
+    if patient_id is not None and not _patient_has_service_sms_consent(patient_id):
+        return 0
     now = _now()
     return repo.insert(
         SYSTEM,
@@ -640,6 +653,23 @@ def deliver(message_id: int, *, attempts: int = 2) -> bool:
         return True
     if rows[0]["status"] == "logged":
         # Local file sink only — not a live delivery; do not reclaim/retry as sent.
+        return False
+    patient_id = rows[0].get("patient_id")
+    if patient_id is not None and not _patient_has_service_sms_consent(patient_id):
+        # Suppress legacy/pending messages too; do not retry them if consent is
+        # later granted, because consent must not retroactively authorize old SMS.
+        repo.update(
+            SYSTEM,
+            "sms_messages",
+            {
+                "status": "failed",
+                "attempts": 10,
+                "last_error": "suppressed: no recorded service SMS consent",
+                "updated_at": _now(),
+            },
+            where="id = ?",
+            params=[message_id],
+        )
         return False
 
     msg = claim_for_send(message_id)
@@ -776,6 +806,8 @@ def send_now(
     appointment_id: int | None = None,
 ) -> tuple[int, bool]:
     mid = queue(phone, body, kind, patient_id=patient_id, appointment_id=appointment_id)
+    if not mid:
+        return 0, False
     return mid, deliver(mid)
 
 
