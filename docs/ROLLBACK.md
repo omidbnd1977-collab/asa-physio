@@ -9,6 +9,26 @@ make deploy ENV=production      # یا: ops/deploy.sh production
 اگر `/api/readyz` بعد از restart سبز نشود، اسکریپت با خطا تمام می‌شود و به شما
 می‌گوید `ops/rollback.sh` بزنید.
 
+### انتشار پین‌شده RC-1 روی Production (`39bfa4d3`)
+
+اگر روی VPS `git show 39bfa4d3` خطای `bad object` داد، یعنی clone سرور هنوز
+objectهای `origin/main` را ندارد — مشکل Remote عمومی نیست:
+
+```bash
+cd /opt/asa-physio
+git fetch origin main
+git cat-file -t 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635   # باید: commit
+git checkout --detach 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+CONFIRM_PRODUCTION=YES make deploy-production-pin
+```
+
+اسکریپت `ops/deploy_production_pin.sh` خودش checkout/`reset --hard` نمی‌کند؛ اگر
+`HEAD` دقیقاً آن SHA نباشد یا working tree کثیف باشد متوقف می‌شود. فقط migrationهای
+`0018` و `0019` را می‌پذیرد، backup را با `integrity_check` و شمارش رکوردها تأیید
+می‌کند، و سرویس را با `systemctl restart asa-physio` بالا می‌آورد تا overrideهای
+`SMS_PROVIDER=webhook` / `REMINDER_BACKGROUND=0` در unit حفظ شوند. Restore دیتابیس
+جزو rollback خودکار نیست و مجوز جدا می‌خواهد.
+
 ## بازگشت
 ```bash
 make rollback                   # به نسخه‌ی قبلی

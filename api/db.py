@@ -110,13 +110,39 @@ def split_statements(sql: str) -> list[str]:
     return out
 
 
-def migrate(conn: sqlite3.Connection | None = None) -> list[str]:
-    """Apply every pending migration in order. Refuses to run if an applied file changed."""
+def migrate(
+    conn: sqlite3.Connection | None = None,
+    *,
+    only: set[str] | None = None,
+) -> list[str]:
+    """Apply pending migrations in order. Refuses to run if an applied file changed.
+
+    When ``only`` is set (version prefixes like ``{"0018","0019"}``):
+    - any pending migration outside that allowlist aborts with no changes;
+    - only allowlisted pending files are applied, still in filename order.
+    """
     conn = conn or get_conn()
     conn.executescript(BOOTSTRAP)
     applied = {r["version"]: r["checksum"] for r in conn.execute("SELECT * FROM schema_migrations")}
+    files = _files()
+    if only is not None:
+        allow = {v.strip() for v in only if v and v.strip()}
+        if not allow:
+            raise RuntimeError("migrate(only=...) requires at least one version prefix")
+        known = {path.name[:4] for path in files}
+        missing = sorted(allow - known)
+        if missing:
+            raise RuntimeError(f"migrate allowlist references missing files: {missing}")
+        pending_all = [path.name[:4] for path in files if path.name[:4] not in applied]
+        unexpected = sorted(v for v in pending_all if v not in allow)
+        if unexpected:
+            raise RuntimeError(
+                "pending migrations outside allowlist — refusing to apply any: "
+                + ", ".join(unexpected)
+            )
+
     done: list[str] = []
-    for path in _files():
+    for path in files:
         version = path.name[:4]
         body = path.read_text(encoding="utf-8")
         checksum = hashlib.sha256(body.encode()).hexdigest()
@@ -126,6 +152,8 @@ def migrate(conn: sqlite3.Connection | None = None) -> list[str]:
                     f"migration {path.name} changed after it was applied — "
                     "migrations are forward only, add a new file instead"
                 )
+            continue
+        if only is not None and version not in only:
             continue
         statements = split_statements(body)
         # Table rebuilds that DROP a parent (e.g. appointments) need FKs off; PRAGMA
@@ -171,11 +199,24 @@ def tables(conn: sqlite3.Connection | None = None) -> list[str]:
     return [r["name"] for r in rows]
 
 
-if __name__ == "__main__":  # python -m api.db
+if __name__ == "__main__":  # python -m api.db [--only 0018,0019]
+    import argparse
+
     from .logging_ import setup_logging
 
+    parser = argparse.ArgumentParser(description="Forward-only SQLite migrations")
+    parser.add_argument(
+        "--only",
+        default="",
+        help="Comma-separated version prefixes to allow (e.g. 0018,0019). "
+        "Any other pending migration aborts.",
+    )
+    args = parser.parse_args()
     setup_logging()
-    applied = migrate()
+    only_set: set[str] | None = None
+    if args.only.strip():
+        only_set = {part.strip() for part in args.only.split(",") if part.strip()}
+    applied = migrate(only=only_set)
     print(f"db: {settings.DB_PATH}")
     print("applied:", applied or "nothing (already up to date)")
     print("tables:", ", ".join(tables()))

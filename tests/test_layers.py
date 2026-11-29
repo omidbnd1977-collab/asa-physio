@@ -100,6 +100,50 @@ class TestLayer03Db:
 
         assert db.migrate() == []
 
+    def test_migrate_only_rejects_unexpected_pending(self, tmp_path, monkeypatch):
+        """Allowlist must fail closed when another version is still pending."""
+        import hashlib
+        import sqlite3
+
+        from api import db
+
+        mig_dir = tmp_path / "migrations"
+        mig_dir.mkdir()
+        (mig_dir / "0001_a.sql").write_text(
+            "CREATE TABLE IF NOT EXISTS t_only_a(x INTEGER);\n", encoding="utf-8"
+        )
+        (mig_dir / "0002_b.sql").write_text(
+            "CREATE TABLE IF NOT EXISTS t_only_b(x INTEGER);\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(db, "MIGRATIONS_DIR", mig_dir)
+
+        # Isolated DB — must not touch the suite's shared test database.
+        db_path = tmp_path / "only.db"
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(db.BOOTSTRAP)
+        with pytest.raises(RuntimeError, match="outside allowlist"):
+            db.migrate(conn, only={"0001"})
+        n = conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+        assert n == 0
+        applied = db.migrate(conn, only={"0001", "0002"})
+        assert [a[:4] for a in applied] == ["0001", "0002"]
+        assert conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+        assert db.migrate(conn, only={"0001", "0002"}) == []
+        body = (mig_dir / "0001_a.sql").read_bytes()
+        bad = hashlib.sha256(b"tampered").hexdigest()
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+            (bad, "0001"),
+        )
+        with pytest.raises(RuntimeError, match="forward only"):
+            db.migrate(conn, only={"0001", "0002"})
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+            (hashlib.sha256(body).hexdigest(), "0001"),
+        )
+        conn.close()
+
     def test_changing_an_applied_migration_is_refused(self, tmp_path):
         import hashlib
 

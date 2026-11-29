@@ -18,6 +18,7 @@ make serve                        # اجرا روی PORT
 | کار | دستور |
 |---|---|
 | انتشار | `make deploy ENV=production` |
+| انتشار پین RC-1 (Production) | اول `git fetch origin main` و checkout دقیق `39bfa4d3…`؛ سپس `CONFIRM_PRODUCTION=YES make deploy-production-pin` |
 | بازگشت به نسخه‌ی قبل | `make rollback` |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
