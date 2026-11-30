@@ -25,6 +25,10 @@ jobs:
       NOTIFY_PROVIDER: file
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Pin-bundle tests need full history for `git merge-base --is-ancestor`
+          # against APP_SHA (default shallow checkout omits older commits).
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
