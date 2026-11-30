@@ -1,4 +1,4 @@
-.PHONY: help install dev test lint fmt build migrate serve stop deploy rollback backup restore loadtest seed
+.PHONY: help install dev test lint fmt build migrate serve stop deploy deploy-production-pin rollback backup restore loadtest seed
 help:            ## show this help
 	@grep -E '^[a-z-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n",$$1,$$2}'
 install:         ## install deps
@@ -19,6 +19,8 @@ stop:            ## stop the local server
 	ops/serve.sh stop staging
 deploy:          ## one-command deploy (ENV=staging|production)
 	ops/deploy.sh $(or $(ENV),staging)
+deploy-production-pin: ## pinned Production deploy (external bundle + APP_REPO at 39bfa4d3; see docs/ROLLBACK.md)
+	@echo "Use ops/extract_production_pin_bundle.sh then run the extracted deploy script with APP_REPO/SCRIPT_SOURCE_SHA"; exit 1
 rollback:        ## roll back to the previous release
 	ops/rollback.sh
 backup:          ## take a verified backup bundle (DB + uploads)

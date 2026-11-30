@@ -1,20 +1,66 @@
 # لایه ۰۵ — انتشار و مسیر بازگشت
 
-## انتشار
+## انتشار Production برای RC-1 (تنها مسیر مجاز)
+
+برای این RC، مسیرهای عمومی زیر **غیرمجاز** هستند و نباید روی Production اجرا شوند:
+
+- `make deploy ENV=production`
+- `ops/deploy.sh production`
+
+آن مسیرها migration نامحدود، prune روی `releases/`، و فرض‌های SMS/systemd ناسازگار با پین RC-1 دارند.
+Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده کند؛ Production این RC فقط از مسیر پین زیر.
+
+### انتشار پین‌شده RC-1 روی Production (جداسازی APP_SHA و SCRIPT_SHA)
+
+- **کد برنامه:** دقیقاً `39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635`
+- **ابزار Deploy:** از commit اصلاحی (مثلاً `f702119…` یا فرزندش که `ops/deploy_production_pin.sh` را دارد) با `git show` به پوشهٔ **خارج از** tree اپ استخراج می‌شود.
+
+اگر `git show 39bfa4d3` روی VPS خطای `bad object` داد، اول objectها را بیاورید:
+
 ```bash
-make deploy ENV=production      # یا: ops/deploy.sh production
+cd /opt/asa-physio
+git fetch origin main
+# و/یا fetch commit اصلاحی Deploy اگر هنوز روی main نیست
+git cat-file -t 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+git cat-file -t <SCRIPT_SHA>
 ```
-هفت مرحله، همه‌شان خودکار: preflight → lint و تست → **پشتیبان‌گیری قبل از هر تغییر**
-→ ساخت استاتیک اثرانگشت‌دار → migration رو به جلو → ثبت release → restart و بررسی سلامت.
-اگر `/api/readyz` بعد از restart سبز نشود، اسکریپت با خطا تمام می‌شود و به شما
-می‌گوید `ops/rollback.sh` بزنید.
+
+سپس **بدون مخلوط کردن treeها**:
+
+```bash
+# 1) استخراج ابزار Deploy از SCRIPT_SHA — HEAD اپ عوض نمی‌شود
+export APP_REPO=/opt/asa-physio
+export PIN_BUNDLE_DIR=/opt/asa-physio-pin-bundle
+export SCRIPT_SHA=<commit-containing-deploy_production_pin.sh>
+git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
+  | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
+
+# 2) tree اپ را روی APP_SHA بگذارید (نه reset --hard؛ checkout detached کافی است)
+git -C "$APP_REPO" checkout --detach 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+
+# 3) Deploy را از bundle بیرونی اجرا کنید
+CONFIRM_PRODUCTION=YES \
+APP_REPO=/opt/asa-physio \
+SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
+  bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
+```
+
+اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل (اسکریپت +
+`production_pin_guards.py`) همان blobهای `SCRIPT_SOURCE_SHA` هستند، و `HEAD` اپ باید
+دقیقاً `39bfa4d3…` و working tree تمیز باشد. قبل از هر تغییر، SHAی HEAD و وضعیت سرویس
+`asa-physio` ثبت و چاپ می‌شود. فقط migrationهای `0018`/`0019`، backup تأییدشده، و
+`systemctl restart asa-physio`. ایمنی SMS از فایل unit + `EnvironmentFile`ها ثابت
+می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`، `REMINDER_BACKGROUND=0`)؛
+در غیر این صورت انتشار متوقف می‌شود. کپی Release fail-closed است و این مسیر
+Releaseهای قبلی را حذف نمی‌کند. Restore DB بدون مجوز جدا انجام نمی‌شود.
 
 ## بازگشت
 ```bash
 make rollback                   # به نسخه‌ی قبلی
 ops/rollback.sh <release-id>    # به یک نسخه‌ی مشخص
 ```
-پنج release آخر در `releases/` نگه داشته می‌شوند. `CURRENT_RELEASE` نسخه‌ی فعال را دارد.
+`CURRENT_RELEASE` نسخه‌ی فعال را دارد. مسیر پین RC-1 Releaseهای قدیمی را prune
+نمی‌کند؛ برای rollback دستی به یک `releases/<id>` موجود تکیه کنید.
 
 ## این مسیر واقعاً استفاده شده است
 

@@ -17,7 +17,9 @@ make serve                        # اجرا روی PORT
 
 | کار | دستور |
 |---|---|
-| انتشار | `make deploy ENV=production` |
+| انتشار Production (RC-1) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` بیرون از tree اپ → `checkout --detach 39bfa4d3…` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle — جزئیات در `docs/ROLLBACK.md` |
+| انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
+| انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
 | بازگشت به نسخه‌ی قبل | `make rollback` |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
