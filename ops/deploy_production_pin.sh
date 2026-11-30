@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Pinned Production deploy for ASA Physio RC-1 SMS attendance merge.
 #
-# Does NOT fetch, checkout, reset, or switch branches.
-# Operator must already have HEAD at REQUIRED_SHA (after a prior git fetch).
+# Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
+# against an application tree whose HEAD is exactly APP_SHA / REQUIRED_SHA.
 #
-# Usage (on VPS, after fetch + checkout to the pin SHA):
-#   CONFIRM_PRODUCTION=YES bash ops/deploy_production_pin.sh
+# Does NOT: fetch, checkout, reset --hard, or switch branches.
+#
+# Usage:
+#   CONFIRM_PRODUCTION=YES \
+#   APP_REPO=/opt/asa-physio \
+#   SCRIPT_SOURCE_SHA=<deploy-fix-commit> \
+#   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 #
 # Guarantees:
-# - HEAD must equal REQUIRED_SHA exactly
-# - working tree must be clean
-# - verified backup before any DB/code side effects beyond the pin tree
+# - running script bytes match git blob at SCRIPT_SOURCE_SHA:ops/deploy_production_pin.sh
+# - APP_REPO HEAD equals REQUIRED_SHA exactly and working tree is clean
+# - verified backup before migrate
 # - migrations ONLY 0018 + 0019 (checksum-pinned); any other pending aborts
-# - does not change SMS/Reminder runtime (systemd unit overrides stay in force)
-# - on failure after migrate: print rollback hint; does NOT restore the DB
+# - systemd restart preserves SMS_PROVIDER=webhook / REMINDER_BACKGROUND=0
+# - on failure: suggest code rollback; does NOT restore the DB
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
 REQUIRED_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 ENVNAME="production"
@@ -26,6 +30,7 @@ MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
 # SHA-256 of migration bodies at REQUIRED_SHA (git show <sha>:path | sha256sum)
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
+SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 
 die() { echo "✘ $*" >&2; exit 1; }
 log() { echo "▸ $*"; }
@@ -33,8 +38,42 @@ log() { echo "▸ $*"; }
 [[ "${CONFIRM_PRODUCTION:-}" == "YES" ]] || die \
   "refusing to run: set CONFIRM_PRODUCTION=YES for explicit production approval"
 
+APP_REPO="${APP_REPO:-}"
+[[ -n "$APP_REPO" ]] || die "set APP_REPO to the application checkout (detached at $REQUIRED_SHA)"
+[[ -d "$APP_REPO/.git" || -f "$APP_REPO/.git" ]] || die "APP_REPO is not a git work tree"
+APP_REPO="$(cd "$APP_REPO" && pwd -P)"
+
+SCRIPT_SOURCE_SHA="${SCRIPT_SOURCE_SHA:-}"
+[[ -n "$SCRIPT_SOURCE_SHA" ]] || die "set SCRIPT_SOURCE_SHA to the commit providing this script"
+SCRIPT_SOURCE_SHA="$(git -C "$APP_REPO" rev-parse --verify "${SCRIPT_SOURCE_SHA}^{commit}")"
+
+git -C "$APP_REPO" cat-file -t "$REQUIRED_SHA" >/dev/null 2>&1 \
+  || die "missing app pin object $REQUIRED_SHA in APP_REPO"
+git -C "$APP_REPO" merge-base --is-ancestor "$REQUIRED_SHA" "$SCRIPT_SOURCE_SHA" \
+  || die "SCRIPT_SOURCE_SHA must be a descendant of app pin $REQUIRED_SHA"
+
+# Prove this running file is exactly the blob from SCRIPT_SOURCE_SHA (not a mixed tree copy).
+SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+git -C "$APP_REPO" cat-file -e "${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH}" \
+  || die "$SCRIPT_RELPATH missing from $SCRIPT_SOURCE_SHA"
+expected_blob="$(git -C "$APP_REPO" rev-parse "${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH}")"
+actual_blob="$(git -C "$APP_REPO" hash-object "$SELF")"
+[[ "$actual_blob" == "$expected_blob" ]] || die \
+  "running script does not match ${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH} — re-extract the pin bundle"
+
+# Refuse to run a copy that still lives inside a non-pin app tree path mixed with tooling commits.
+# (External bundle is preferred; in-tree run is allowed only when HEAD==REQUIRED_SHA and
+#  the script file is not required to exist in that tree.)
+case "$SELF" in
+  "$APP_REPO"/*)
+    # In-tree execution: file may be absent at REQUIRED_SHA; still OK if blob matches SCRIPT_SOURCE_SHA
+    # but working tree must remain clean and HEAD pinned.
+    ;;
+esac
+
+cd "$APP_REPO"
+
 [[ -f ".env.${ENVNAME}" ]] || die "missing .env.${ENVNAME}"
-# Load env for DB_PATH / PORT only — never print secret values.
 set -a
 # shellcheck disable=SC1090
 . "./.env.${ENVNAME}"
@@ -42,21 +81,18 @@ set +a
 : "${SECRET_KEY:?SECRET_KEY must be set in .env.${ENVNAME}}"
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
-[[ -n "$HEAD_SHA" ]] || die "not a git repository / cannot read HEAD"
 [[ "$HEAD_SHA" == "$REQUIRED_SHA" ]] || die \
-  "HEAD is ${HEAD_SHA}, required ${REQUIRED_SHA} — checkout that commit yourself (no auto checkout)"
+  "APP_REPO HEAD is ${HEAD_SHA}, required ${REQUIRED_SHA} — checkout that commit yourself (no auto checkout)"
 
 if [[ -n "$(git status --porcelain)" ]]; then
-  die "working tree is dirty — commit/stash locally first; deploy pin will not modify git state"
+  die "working tree is dirty — deploy pin will not modify git state"
 fi
 
-# Migration files must match the pinned checksums (tamper / wrong tree).
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
-[[ -f "$MIG_0018" && -f "$MIG_0019" ]] || die "pinned migration files missing"
+[[ -f "$MIG_0018" && -f "$MIG_0019" ]] || die "pinned migration files missing from app tree"
 [[ "$(sha_file "$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
 
-# SMS / Reminder must remain safe under systemd (do not rewrite unit or .env).
 if command -v systemctl >/dev/null 2>&1; then
   UNIT_ENV="$(systemctl show asa-physio -p Environment --value 2>/dev/null || true)"
   echo "$UNIT_ENV" | tr ' ' '\n' | grep -qx 'SMS_PROVIDER=webhook' \
@@ -140,7 +176,6 @@ POST_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 [[ "$POST_MIG" == "$EXPECTED_MIG_COUNT" ]] || die \
   "schema_migrations after migrate is ${POST_MIG}, expected ${EXPECTED_MIG_COUNT}"
 
-# Patient/appointment data must not shrink.
 POST_PATIENTS="$(count_sql "$DB_PATH" patients)"
 POST_APPTS="$(count_sql "$DB_PATH" appointments)"
 POST_SESSIONS="$(count_sql "$DB_PATH" sessions)"
@@ -154,6 +189,7 @@ log "snapshot release $REL"
 mkdir -p "$RELDIR"
 cp -r api migrations public build_static.py "$RELDIR"/ 2>/dev/null || true
 git rev-parse HEAD > "$RELDIR/GIT_SHA"
+printf '%s\n' "$SCRIPT_SOURCE_SHA" > "$RELDIR/SCRIPT_SOURCE_SHA"
 echo "$REL" > CURRENT_RELEASE
 ls -1t releases 2>/dev/null | tail -n +6 | xargs -r -I{} rm -rf "releases/{}"
 
@@ -173,7 +209,8 @@ curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT}/booking" | gr
   || die "booking page not 200"
 
 echo "✔ pinned production deploy ok"
-echo "   sha=${REQUIRED_SHA}"
+echo "   app_sha=${REQUIRED_SHA}"
+echo "   script_sha=${SCRIPT_SOURCE_SHA}"
 echo "   schema_migrations=${POST_MIG}"
 echo "   backup=${BACKUP}"
 echo "   release=${REL}"

@@ -9,25 +9,46 @@ make deploy ENV=production      # یا: ops/deploy.sh production
 اگر `/api/readyz` بعد از restart سبز نشود، اسکریپت با خطا تمام می‌شود و به شما
 می‌گوید `ops/rollback.sh` بزنید.
 
-### انتشار پین‌شده RC-1 روی Production (`39bfa4d3`)
+### انتشار پین‌شده RC-1 روی Production (جداسازی APP_SHA و SCRIPT_SHA)
 
-اگر روی VPS `git show 39bfa4d3` خطای `bad object` داد، یعنی clone سرور هنوز
-objectهای `origin/main` را ندارد — مشکل Remote عمومی نیست:
+- **کد برنامه:** دقیقاً `39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635`
+- **ابزار Deploy:** از commit اصلاحی (مثلاً `f702119…` یا فرزندش که `ops/deploy_production_pin.sh` را دارد) با `git show` به پوشهٔ **خارج از** tree اپ استخراج می‌شود.
+
+اگر `git show 39bfa4d3` روی VPS خطای `bad object` داد، اول objectها را بیاورید:
 
 ```bash
 cd /opt/asa-physio
 git fetch origin main
-git cat-file -t 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635   # باید: commit
-git checkout --detach 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
-CONFIRM_PRODUCTION=YES make deploy-production-pin
+# و/یا fetch commit اصلاحی Deploy اگر هنوز روی main نیست
+git cat-file -t 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+git cat-file -t <SCRIPT_SHA>
 ```
 
-اسکریپت `ops/deploy_production_pin.sh` خودش checkout/`reset --hard` نمی‌کند؛ اگر
-`HEAD` دقیقاً آن SHA نباشد یا working tree کثیف باشد متوقف می‌شود. فقط migrationهای
-`0018` و `0019` را می‌پذیرد، backup را با `integrity_check` و شمارش رکوردها تأیید
-می‌کند، و سرویس را با `systemctl restart asa-physio` بالا می‌آورد تا overrideهای
-`SMS_PROVIDER=webhook` / `REMINDER_BACKGROUND=0` در unit حفظ شوند. Restore دیتابیس
-جزو rollback خودکار نیست و مجوز جدا می‌خواهد.
+سپس **بدون مخلوط کردن treeها**:
+
+```bash
+# 1) استخراج ابزار Deploy از SCRIPT_SHA — HEAD اپ عوض نمی‌شود
+export APP_REPO=/opt/asa-physio
+export PIN_BUNDLE_DIR=/opt/asa-physio-pin-bundle
+export SCRIPT_SHA=<commit-containing-deploy_production_pin.sh>
+git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
+  | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
+
+# 2) tree اپ را روی APP_SHA بگذارید (نه reset --hard؛ checkout detached کافی است)
+git -C "$APP_REPO" checkout --detach 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+
+# 3) Deploy را از bundle بیرونی اجرا کنید
+CONFIRM_PRODUCTION=YES \
+APP_REPO=/opt/asa-physio \
+SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
+  bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
+```
+
+اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل در حال اجرا همان blobِ
+`SCRIPT_SOURCE_SHA:ops/deploy_production_pin.sh` است، و `HEAD` اپ باید دقیقاً
+`39bfa4d3…` و working tree تمیز باشد. فقط migrationهای `0018`/`0019`، backup تأییدشده،
+و `systemctl restart asa-physio` (حفظ webhook / `REMINDER_BACKGROUND=0`). Restore DB
+بدون مجوز جدا انجام نمی‌شود.
 
 ## بازگشت
 ```bash
