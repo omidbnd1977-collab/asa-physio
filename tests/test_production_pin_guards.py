@@ -115,3 +115,8 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "assert-sms" in text
     # Must not rely solely on systemctl show -p Environment for SMS proof.
     assert "systemctl show asa-physio -p Environment --value" not in text
+    # New backup bundle format via official verify (not legacy asa-*.db.gz).
+    assert "ops.backup_core verify" in text
+    assert "select-backup" in text
+    assert "assert-backup-counts" in text
+    assert "asa-*.db.gz" not in text

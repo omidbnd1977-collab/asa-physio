@@ -20,6 +20,11 @@ REQUIRED_SMS = {
 RELEASE_REQUIRED_DIRS = ("api", "migrations", "public")
 RELEASE_REQUIRED_FILES = ("build_static.py", "GIT_SHA", "SCRIPT_SOURCE_SHA")
 
+BACKUP_BUNDLE_PREFIX = "asa-"
+BACKUP_OK_MARKER = "OK"
+BACKUP_MANIFEST = "manifest.json"
+BACKUP_DB_GZ = "database.sqlite.gz"
+
 _ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _UNIT_ENV = re.compile(r"^Environment=(.+)$")
 _UNIT_ENVFILE = re.compile(r"^EnvironmentFile=(-?)(.+)$")
@@ -174,6 +179,79 @@ def verify_release_snapshot(reldir: Path) -> None:
             raise RuntimeError(f"release incomplete: empty file {name}")
 
 
+def select_latest_ok_backup_bundle(backup_dir: Path) -> Path:
+    """Pick newest ``asa-<stamp>`` directory that has OK + manifest (new format).
+
+    Ignores legacy ``asa-*.db.gz`` files and ``.partial-`` / ``.failed-`` dirs.
+    Does not mutate or delete anything.
+    """
+    if not backup_dir.is_dir():
+        raise FileNotFoundError(f"backup dir missing: {backup_dir}")
+    candidates: list[Path] = []
+    for path in backup_dir.iterdir():
+        if not path.is_dir():
+            continue
+        name = path.name
+        if not name.startswith(BACKUP_BUNDLE_PREFIX):
+            continue
+        if not (path / BACKUP_OK_MARKER).is_file():
+            continue
+        if not (path / BACKUP_MANIFEST).is_file():
+            continue
+        candidates.append(path)
+    if not candidates:
+        raise FileNotFoundError(
+            f"no complete OK backup bundle under {backup_dir} "
+            f"(expected {BACKUP_BUNDLE_PREFIX}<stamp>/ with {BACKUP_OK_MARKER})"
+        )
+    return sorted(candidates, key=lambda p: p.name, reverse=True)[0]
+
+
+def assert_backup_db_counts(
+    bundle: Path,
+    *,
+    patients: int,
+    appointments: int,
+    sessions: int,
+    schema_migrations: int,
+) -> None:
+    """Gunzip bundle DB and require live pre-counts to match (no restore/write)."""
+    import gzip
+    import sqlite3
+    import tempfile
+
+    db_gz = bundle / BACKUP_DB_GZ
+    if not db_gz.is_file():
+        raise FileNotFoundError(f"missing {BACKUP_DB_GZ} in {bundle}")
+    with tempfile.TemporaryDirectory(prefix="asa-pin-bak-counts-") as tmp:
+        db_path = Path(tmp) / "check.sqlite"
+        with gzip.open(db_gz, "rb") as src, open(db_path, "wb") as dst:
+            dst.write(src.read())
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            if not row or row[0] != "ok":
+                raise RuntimeError(f"backup integrity_check failed: {row}")
+            got = {
+                "patients": conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0],
+                "appointments": conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0],
+                "sessions": conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+                "schema_migrations": conn.execute(
+                    "SELECT COUNT(*) FROM schema_migrations"
+                ).fetchone()[0],
+            }
+        finally:
+            conn.close()
+    expected = {
+        "patients": patients,
+        "appointments": appointments,
+        "sessions": sessions,
+        "schema_migrations": schema_migrations,
+    }
+    if got != expected:
+        raise RuntimeError(f"backup counts mismatch: got={got} expected={expected}")
+
+
 def _cmd_assert_sms(args: argparse.Namespace) -> int:
     paths = [Path(args.fragment)]
     for drop in args.drop_in or []:
@@ -189,6 +267,24 @@ def _cmd_assert_sms(args: argparse.Namespace) -> int:
 def _cmd_verify_release(args: argparse.Namespace) -> int:
     verify_release_snapshot(Path(args.reldir))
     print(f"release_verified={args.reldir}")
+    return 0
+
+
+def _cmd_select_backup(args: argparse.Namespace) -> int:
+    bundle = select_latest_ok_backup_bundle(Path(args.backup_dir))
+    print(bundle)
+    return 0
+
+
+def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
+    assert_backup_db_counts(
+        Path(args.bundle),
+        patients=args.patients,
+        appointments=args.appointments,
+        sessions=args.sessions,
+        schema_migrations=args.schema_migrations,
+    )
+    print("backup_counts_match")
     return 0
 
 
@@ -209,6 +305,24 @@ def main(argv: list[str] | None = None) -> int:
     p_rel = sub.add_parser("verify-release", help="Verify release snapshot completeness")
     p_rel.add_argument("reldir", help="Path to releases/<id>")
     p_rel.set_defaults(func=_cmd_verify_release)
+
+    p_bak = sub.add_parser(
+        "select-backup",
+        help="Print newest complete asa-<stamp> backup bundle path (OK+manifest)",
+    )
+    p_bak.add_argument("backup_dir", help="Backup directory (e.g. data/backups)")
+    p_bak.set_defaults(func=_cmd_select_backup)
+
+    p_cnt = sub.add_parser(
+        "assert-backup-counts",
+        help="Require gunzipped backup DB counts to match live pre-counts",
+    )
+    p_cnt.add_argument("bundle", help="Path to asa-<stamp> bundle directory")
+    p_cnt.add_argument("--patients", type=int, required=True)
+    p_cnt.add_argument("--appointments", type=int, required=True)
+    p_cnt.add_argument("--sessions", type=int, required=True)
+    p_cnt.add_argument("--schema-migrations", type=int, required=True)
+    p_cnt.set_defaults(func=_cmd_assert_backup_counts)
 
     args = parser.parse_args(argv)
     try:
