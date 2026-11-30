@@ -54,7 +54,10 @@ jobs:
 
       - name: Migrations are forward-only
         run: |
-          git fetch origin ${{ github.base_ref || 'main' }} --depth=1 || true
+          # Do NOT use --depth=1 here: a shallow re-fetch after checkout(fetch-depth:0)
+          # truncates history and breaks pin-bundle ancestry checks
+          # (git merge-base --is-ancestor APP_SHA HEAD).
+          git fetch origin ${{ github.base_ref || 'main' }} || true
           CHANGED=$(git diff --name-only --diff-filter=MD \
             origin/${{ github.base_ref || 'main' }}...HEAD -- migrations/ || true)
           if [ -n "$CHANGED" ]; then

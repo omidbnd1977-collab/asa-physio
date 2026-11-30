@@ -165,7 +165,9 @@ echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} sessions=${PRE_SESSI
   "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..19)"
 
 log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
-ops/backup.sh
+# BACKUP_KEEP=0 → ops.backup_core skips retention prune (keep < 1).
+# Pin deploy must never delete prior production backups.
+BACKUP_KEEP=0 ops/backup.sh
 BACKUP="$(python3 "$GUARDS_PY" select-backup "$BACKUP_DIR")" \
   || die "no complete OK backup bundle after ops/backup.sh (expected asa-<stamp>/)"
 [[ -d "$BACKUP" ]] || die "selected backup is not a directory: $BACKUP"

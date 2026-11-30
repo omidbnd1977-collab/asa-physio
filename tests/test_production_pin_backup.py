@@ -14,6 +14,9 @@ from ops.production_pin_guards import (
     select_latest_ok_backup_bundle,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY_SH = ROOT / "ops" / "deploy_production_pin.sh"
+
 
 def _seed_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,3 +153,30 @@ def test_assert_backup_counts_fail_on_mismatch(tmp_path: Path):
             sessions=1,
             schema_migrations=1,
         )
+
+
+def test_backup_keep_zero_does_not_delete_prior_bundles(tmp_path: Path):
+    """Pin deploy uses BACKUP_KEEP=0 so retention must not remove existing OK bundles."""
+    db = tmp_path / "asa.db"
+    uploads = tmp_path / "uploads"
+    bak = tmp_path / "backups"
+    _seed_db(db)
+    _seed_uploads(uploads)
+    first = create_backup(db_path=db, upload_dir=uploads, backup_dir=bak, keep=5)
+    preserved = bak / "asa-20190101T000000Z"
+    first.bundle_dir.rename(preserved)
+    (preserved / "OK").write_text("ok\n", encoding="utf-8")
+    # keep=0 must retain prior OK bundles (pin deploy contract).
+    second = create_backup(db_path=db, upload_dir=uploads, backup_dir=bak, keep=0)
+    assert preserved.is_dir()
+    assert (preserved / "OK").is_file()
+    assert second.bundle_dir.is_dir()
+    assert (second.bundle_dir / "OK").is_file()
+    remaining = sorted(p.name for p in bak.iterdir() if p.is_dir() and p.name.startswith("asa-"))
+    assert preserved.name in remaining
+    assert second.bundle_dir.name in remaining
+
+
+def test_deploy_script_disables_backup_retention_prune():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    assert "BACKUP_KEEP=0 ops/backup.sh" in text

@@ -23,15 +23,41 @@ def _git_bytes(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
+def _git_ok(*args: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", *args],
+            cwd=ROOT,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _require_app_sha_ancestor_of(commit: str) -> None:
+    """Fail closed if APP_SHA is missing or not a true ancestor of ``commit``."""
+    if not _git_ok("cat-file", "-t", APP_SHA):
+        raise AssertionError(
+            f"APP_SHA object missing: {APP_SHA} — fetch full history (fetch-depth: 0)"
+        )
+    if _git_ok("merge-base", "--is-ancestor", APP_SHA, commit):
+        return
+    shallow = _git("rev-parse", "--is-shallow-repository")
+    raise AssertionError(
+        f"APP_SHA {APP_SHA} is not an ancestor of {commit} "
+        f"(shallow={shallow}). A later `git fetch --depth=1` after a full "
+        "checkout truncates history and breaks this check; CI must keep full history."
+    )
+
+
 @pytest.fixture(scope="module")
 def script_sha() -> str:
-    """Current HEAD must contain the pin tooling and be a descendant of APP_SHA."""
+    """SCRIPT_SHA is HEAD when it carries pin tooling and descends from APP_SHA."""
     head = _git("rev-parse", "HEAD")
-    _git("merge-base", "--is-ancestor", APP_SHA, head)
-    # Tooling files must exist at HEAD.
-    _git("cat-file", "-e", f"{head}:{SCRIPT_PATH}")
-    _git("cat-file", "-e", f"{head}:{EXTRACT_PATH}")
-    _git("cat-file", "-e", f"{head}:{GUARDS_PATH}")
+    _require_app_sha_ancestor_of(head)
+    for rel in (SCRIPT_PATH, EXTRACT_PATH, GUARDS_PATH):
+        _git("cat-file", "-e", f"{head}:{rel}")
     return head
 
 
@@ -72,7 +98,33 @@ def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
 
 
 def test_script_requires_descendant_relationship(script_sha: str):
-    assert _git("merge-base", "--is-ancestor", APP_SHA, script_sha) == ""
+    _require_app_sha_ancestor_of(script_sha)
+    assert _git_ok("merge-base", "--is-ancestor", APP_SHA, script_sha)
+
+
+def test_ancestry_check_fails_closed_when_app_sha_not_ancestor(tmp_path: Path):
+    """Orphan commit proves we still require a real ancestor edge to APP_SHA."""
+    orphan = subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "user.name=pin-test",
+            "-c",
+            "user.email=pin-test@example.invalid",
+            "commit-tree",
+            f"{APP_SHA}^{{tree}}",
+            "-m",
+            "orphan pin ancestry probe",
+        ],
+        cwd=ROOT,
+        text=True,
+    ).strip()
+    assert orphan
+    assert orphan != APP_SHA
+    # Orphan shares tree with APP_SHA but is not a descendant in history.
+    assert not _git_ok("merge-base", "--is-ancestor", APP_SHA, orphan)
+    with pytest.raises(AssertionError, match="not an ancestor"):
+        _require_app_sha_ancestor_of(orphan)
 
 
 def test_pinned_migration_checksums_at_app_sha():

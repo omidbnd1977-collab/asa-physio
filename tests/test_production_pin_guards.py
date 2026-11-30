@@ -120,3 +120,5 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "select-backup" in text
     assert "assert-backup-counts" in text
     assert "asa-*.db.gz" not in text
+    # Pin deploy must disable retention prune of prior backups.
+    assert "BACKUP_KEEP=0" in text
