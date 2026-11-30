@@ -16,7 +16,7 @@
 # Guarantees:
 # - running script (+ guards module) bytes match git blobs at SCRIPT_SOURCE_SHA
 # - APP_REPO HEAD equals REQUIRED_SHA exactly and working tree is clean
-# - verified backup before migrate
+# - verified backup bundle (asa-<stamp>/ + ops.backup_core verify) before migrate
 # - migrations ONLY 0018 + 0019 (checksum-pinned); any other pending aborts
 # - SMS/notify/reminder proven safe from unit file + EnvironmentFile (fail-closed)
 # - on failure: suggest code rollback; does NOT restore the DB
@@ -164,32 +164,23 @@ echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} sessions=${PRE_SESSI
 [[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" ]] || die \
   "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..19)"
 
-log "backup"
-ops/backup.sh
-BACKUP="$(ls -1t "$BACKUP_DIR"/asa-*.db.gz 2>/dev/null | head -1 || true)"
-[[ -n "$BACKUP" && -f "$BACKUP" ]] || die "backup file missing after ops/backup.sh"
-gzip -t "$BACKUP" || die "backup gzip integrity failed: $BACKUP"
-
-VERIFY_DB="$(mktemp "${TMPDIR:-/tmp}/asa-bak-XXXXXX.db")"
-trap 'rm -f "$VERIFY_DB"' EXIT
-gunzip -c "$BACKUP" > "$VERIFY_DB"
-python3 - "$VERIFY_DB" "$PRE_PATIENTS" "$PRE_APPTS" "$PRE_SESSIONS" "$PRE_MIG" <<'PY'
-import sqlite3, sys
-db, p, a, s, m = sys.argv[1], *map(int, sys.argv[2:])
-c = sqlite3.connect(db)
-row = c.execute("PRAGMA integrity_check").fetchone()
-assert row and row[0] == "ok", f"integrity_check failed: {row}"
-got_p = c.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
-got_a = c.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
-got_s = c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-got_m = c.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-assert got_p == p and got_a == a and got_s == s and got_m == m, (
-    f"backup counts mismatch: patients {got_p}/{p}, appointments {got_a}/{a}, "
-    f"sessions {got_s}/{s}, schema_migrations {got_m}/{m}"
-)
-print("backup_verified integrity=ok counts_match")
-c.close()
-PY
+log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
+# BACKUP_KEEP=0 → ops.backup_core skips retention prune (keep < 1).
+# Pin deploy must never delete prior production backups.
+BACKUP_KEEP=0 ops/backup.sh
+BACKUP="$(python3 "$GUARDS_PY" select-backup "$BACKUP_DIR")" \
+  || die "no complete OK backup bundle after ops/backup.sh (expected asa-<stamp>/)"
+[[ -d "$BACKUP" ]] || die "selected backup is not a directory: $BACKUP"
+# Official verify: OK marker, manifest, SHA256 sidecars, integrity_check=ok
+python3 -m ops.backup_core verify "$BACKUP" \
+  || die "ops.backup_core verify failed for $BACKUP — refusing migrate"
+python3 "$GUARDS_PY" assert-backup-counts "$BACKUP" \
+  --patients "$PRE_PATIENTS" \
+  --appointments "$PRE_APPTS" \
+  --sessions "$PRE_SESSIONS" \
+  --schema-migrations "$PRE_MIG" \
+  || die "backup row counts do not match live DB — refusing migrate"
+echo "   backup_bundle=${BACKUP}"
 
 log "checks (isolated from production DB)"
 ruff check api tests build_static.py
