@@ -49,7 +49,9 @@ def test_envfile_overridden_by_unit_environment(tmp_path: Path):
 
 def test_assert_sms_fails_when_live_provider_wins(tmp_path: Path):
     env_file = tmp_path / "runtime.env"
-    env_file.write_text("SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=0\n", encoding="utf-8")
+    env_file.write_text(
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=0\n", encoding="utf-8"
+    )
     unit = tmp_path / "asa-physio.service"
     unit.write_text(
         f"[Service]\nEnvironmentFile={env_file.as_posix()}\n",
