@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
 EXTRACT_PATH = "ops/extract_production_pin_bundle.sh"
+GUARDS_PATH = "ops/production_pin_guards.py"
 
 
 def _git(*args: str) -> str:
@@ -30,6 +31,7 @@ def script_sha() -> str:
     # Tooling files must exist at HEAD.
     _git("cat-file", "-e", f"{head}:{SCRIPT_PATH}")
     _git("cat-file", "-e", f"{head}:{EXTRACT_PATH}")
+    _git("cat-file", "-e", f"{head}:{GUARDS_PATH}")
     return head
 
 
@@ -52,18 +54,21 @@ def test_app_pin_commit_exists_and_has_migrations():
 
 
 def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
-    """Simulate extract: write blob from SCRIPT_SHA outside the app tree and verify hash-object."""
+    """Simulate extract: write blobs from SCRIPT_SHA outside the app tree and verify hash-object."""
     bundle = tmp_path / "pin-bundle"
     bundle.mkdir()
-    out = bundle / "deploy_production_pin.sh"
-    blob = _git_bytes("show", f"{script_sha}:{SCRIPT_PATH}")
-    out.write_bytes(blob)
-    expected = _git("rev-parse", f"{script_sha}:{SCRIPT_PATH}")
-    actual = _git("hash-object", str(out))
-    assert actual == expected
-
-    # App tree HEAD is unrelated to whether bundle matches SCRIPT_SHA.
-    assert hashlib.sha256(blob).hexdigest() == hashlib.sha256(out.read_bytes()).hexdigest()
+    for rel, name in (
+        (SCRIPT_PATH, "deploy_production_pin.sh"),
+        (GUARDS_PATH, "production_pin_guards.py"),
+        (EXTRACT_PATH, "extract_production_pin_bundle.sh"),
+    ):
+        out = bundle / name
+        blob = _git_bytes("show", f"{script_sha}:{rel}")
+        out.write_bytes(blob)
+        expected = _git("rev-parse", f"{script_sha}:{rel}")
+        actual = _git("hash-object", str(out))
+        assert actual == expected, rel
+        assert hashlib.sha256(blob).hexdigest() == hashlib.sha256(out.read_bytes()).hexdigest()
 
 
 def test_script_requires_descendant_relationship(script_sha: str):

@@ -4,7 +4,8 @@
 # Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
 # against an application tree whose HEAD is exactly APP_SHA / REQUIRED_SHA.
 #
-# Does NOT: fetch, checkout, reset --hard, or switch branches.
+# Does NOT: fetch, checkout, reset --hard, switch branches, prune old releases,
+# or restore the database.
 #
 # Usage:
 #   CONFIRM_PRODUCTION=YES \
@@ -13,11 +14,11 @@
 #   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 #
 # Guarantees:
-# - running script bytes match git blob at SCRIPT_SOURCE_SHA:ops/deploy_production_pin.sh
+# - running script (+ guards module) bytes match git blobs at SCRIPT_SOURCE_SHA
 # - APP_REPO HEAD equals REQUIRED_SHA exactly and working tree is clean
 # - verified backup before migrate
 # - migrations ONLY 0018 + 0019 (checksum-pinned); any other pending aborts
-# - systemd restart preserves SMS_PROVIDER=webhook / REMINDER_BACKGROUND=0
+# - SMS/notify/reminder proven safe from unit file + EnvironmentFile (fail-closed)
 # - on failure: suggest code rollback; does NOT restore the DB
 set -euo pipefail
 
@@ -31,6 +32,8 @@ MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
+GUARDS_RELPATH="ops/production_pin_guards.py"
+UNIT_NAME="asa-physio"
 
 die() { echo "✘ $*" >&2; exit 1; }
 log() { echo "▸ $*"; }
@@ -45,7 +48,8 @@ APP_REPO="$(cd "$APP_REPO" && pwd -P)"
 
 SCRIPT_SOURCE_SHA="${SCRIPT_SOURCE_SHA:-}"
 [[ -n "$SCRIPT_SOURCE_SHA" ]] || die "set SCRIPT_SOURCE_SHA to the commit providing this script"
-SCRIPT_SOURCE_SHA="$(git -C "$APP_REPO" rev-parse --verify "${SCRIPT_SOURCE_SHA}^{commit}")"
+SCRIPT_SOURCE_SHA="$(git -C "$APP_REPO" rev-parse --verify "${SCRIPT_SOURCE_SHA}^{commit}")" \
+  || die "cannot resolve SCRIPT_SOURCE_SHA"
 
 git -C "$APP_REPO" cat-file -t "$REQUIRED_SHA" >/dev/null 2>&1 \
   || die "missing app pin object $REQUIRED_SHA in APP_REPO"
@@ -54,22 +58,23 @@ git -C "$APP_REPO" merge-base --is-ancestor "$REQUIRED_SHA" "$SCRIPT_SOURCE_SHA"
 
 # Prove this running file is exactly the blob from SCRIPT_SOURCE_SHA (not a mixed tree copy).
 SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
-git -C "$APP_REPO" cat-file -e "${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH}" \
-  || die "$SCRIPT_RELPATH missing from $SCRIPT_SOURCE_SHA"
-expected_blob="$(git -C "$APP_REPO" rev-parse "${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH}")"
-actual_blob="$(git -C "$APP_REPO" hash-object "$SELF")"
-[[ "$actual_blob" == "$expected_blob" ]] || die \
-  "running script does not match ${SCRIPT_SOURCE_SHA}:${SCRIPT_RELPATH} — re-extract the pin bundle"
+BUNDLE_DIR="$(dirname "$SELF")"
+GUARDS_PY="$BUNDLE_DIR/production_pin_guards.py"
+[[ -f "$GUARDS_PY" ]] || die "missing $GUARDS_PY next to deploy script — re-extract the pin bundle"
 
-# Refuse to run a copy that still lives inside a non-pin app tree path mixed with tooling commits.
-# (External bundle is preferred; in-tree run is allowed only when HEAD==REQUIRED_SHA and
-#  the script file is not required to exist in that tree.)
-case "$SELF" in
-  "$APP_REPO"/*)
-    # In-tree execution: file may be absent at REQUIRED_SHA; still OK if blob matches SCRIPT_SOURCE_SHA
-    # but working tree must remain clean and HEAD pinned.
-    ;;
-esac
+verify_blob() {
+  local relpath="$1" file="$2"
+  git -C "$APP_REPO" cat-file -e "${SCRIPT_SOURCE_SHA}:${relpath}" \
+    || die "$relpath missing from $SCRIPT_SOURCE_SHA"
+  local expected actual
+  expected="$(git -C "$APP_REPO" rev-parse "${SCRIPT_SOURCE_SHA}:${relpath}")"
+  actual="$(git -C "$APP_REPO" hash-object "$file")"
+  [[ "$actual" == "$expected" ]] || die \
+    "file does not match ${SCRIPT_SOURCE_SHA}:${relpath} — re-extract the pin bundle"
+}
+
+verify_blob "$SCRIPT_RELPATH" "$SELF"
+verify_blob "$GUARDS_RELPATH" "$GUARDS_PY"
 
 cd "$APP_REPO"
 
@@ -80,30 +85,59 @@ set -a
 set +a
 : "${SECRET_KEY:?SECRET_KEY must be set in .env.${ENVNAME}}"
 
-HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+# --- Preflight identity (before any mutate): record HEAD + service; fail closed ---
+log "preflight identity (before any change)"
+HEAD_SHA="$(git rev-parse HEAD)" || die "cannot record HEAD SHA"
+[[ -n "$HEAD_SHA" ]] || die "empty HEAD SHA"
+echo "   recorded_head=${HEAD_SHA}"
 [[ "$HEAD_SHA" == "$REQUIRED_SHA" ]] || die \
   "APP_REPO HEAD is ${HEAD_SHA}, required ${REQUIRED_SHA} — checkout that commit yourself (no auto checkout)"
 
 if [[ -n "$(git status --porcelain)" ]]; then
   die "working tree is dirty — deploy pin will not modify git state"
 fi
+echo "   recorded_working_tree=clean"
+
+command -v systemctl >/dev/null 2>&1 \
+  || die "systemctl required for Production pin deploy (SMS safety + restart)"
+
+SERVICE_STATE="$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
+[[ -n "$SERVICE_STATE" ]] || die "cannot record systemctl is-active for $UNIT_NAME"
+echo "   recorded_service_state=${SERVICE_STATE}"
+[[ "$SERVICE_STATE" == "active" ]] || die \
+  "$UNIT_NAME must be active before deploy (got: ${SERVICE_STATE})"
+
+SERVICE_SUBSTATE="$(systemctl show "$UNIT_NAME" -p SubState --value)" \
+  || die "cannot record SubState for $UNIT_NAME"
+[[ -n "$SERVICE_SUBSTATE" ]] || die "empty SubState for $UNIT_NAME"
+echo "   recorded_service_substate=${SERVICE_SUBSTATE}"
+
+FRAGMENT_PATH="$(systemctl show "$UNIT_NAME" -p FragmentPath --value)" \
+  || die "cannot read FragmentPath for $UNIT_NAME"
+[[ -n "$FRAGMENT_PATH" && -f "$FRAGMENT_PATH" ]] || die \
+  "FragmentPath missing or unreadable for $UNIT_NAME (got: '${FRAGMENT_PATH:-}')"
+echo "   recorded_unit_fragment=${FRAGMENT_PATH}"
+
+DROP_IN_PATHS="$(systemctl show "$UNIT_NAME" -p DropInPaths --value 2>/dev/null || true)"
+echo "   recorded_unit_drop_ins=${DROP_IN_PATHS:-<none>}"
+
+# Prove SMS/notify/reminder from real unit + EnvironmentFile (not systemctl Environment alone).
+log "prove SMS/Reminder safety from unit + EnvironmentFile"
+SMS_ARGS=(--fragment "$FRAGMENT_PATH")
+# shellcheck disable=SC2206
+DROP_ARR=( $DROP_IN_PATHS )
+for drop in "${DROP_ARR[@]+"${DROP_ARR[@]}"}"; do
+  [[ -n "$drop" ]] || continue
+  [[ -f "$drop" ]] || die "drop-in path not readable: $drop"
+  SMS_ARGS+=(--drop-in "$drop")
+done
+python3 "$GUARDS_PY" assert-sms "${SMS_ARGS[@]}" \
+  || die "SMS/Reminder safety not proven — refusing deploy (will not enable live SMS/Reminder)"
 
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
 [[ -f "$MIG_0018" && -f "$MIG_0019" ]] || die "pinned migration files missing from app tree"
 [[ "$(sha_file "$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
-
-if command -v systemctl >/dev/null 2>&1; then
-  UNIT_ENV="$(systemctl show asa-physio -p Environment --value 2>/dev/null || true)"
-  echo "$UNIT_ENV" | tr ' ' '\n' | grep -qx 'SMS_PROVIDER=webhook' \
-    || die "asa-physio unit must keep SMS_PROVIDER=webhook (no live SMS)"
-  echo "$UNIT_ENV" | tr ' ' '\n' | grep -qx 'NOTIFY_PROVIDER=webhook' \
-    || die "asa-physio unit must keep NOTIFY_PROVIDER=webhook"
-  echo "$UNIT_ENV" | tr ' ' '\n' | grep -qx 'REMINDER_BACKGROUND=0' \
-    || die "asa-physio unit must keep REMINDER_BACKGROUND=0"
-  systemctl is-active --quiet asa-physio \
-    || die "asa-physio service is not active before deploy"
-fi
 
 DB_PATH="${DB_PATH:-data/asa.db}"
 BACKUP_DIR="${BACKUP_DIR:-data/backups}"
@@ -187,18 +221,18 @@ REL="$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short HEAD)"
 RELDIR="releases/$REL"
 log "snapshot release $REL"
 mkdir -p "$RELDIR"
-cp -r api migrations public build_static.py "$RELDIR"/ 2>/dev/null || true
-git rev-parse HEAD > "$RELDIR/GIT_SHA"
-printf '%s\n' "$SCRIPT_SOURCE_SHA" > "$RELDIR/SCRIPT_SOURCE_SHA"
-echo "$REL" > CURRENT_RELEASE
-ls -1t releases 2>/dev/null | tail -n +6 | xargs -r -I{} rm -rf "releases/{}"
+# Fail closed on copy errors; never prune older releases in this pin path.
+cp -a api migrations public build_static.py "$RELDIR"/ \
+  || die "release copy failed — aborting before restart"
+git rev-parse HEAD > "$RELDIR/GIT_SHA" || die "cannot write release GIT_SHA"
+printf '%s\n' "$SCRIPT_SOURCE_SHA" > "$RELDIR/SCRIPT_SOURCE_SHA" \
+  || die "cannot write release SCRIPT_SOURCE_SHA"
+python3 "$GUARDS_PY" verify-release "$RELDIR" \
+  || die "release snapshot incomplete — aborting before restart"
+echo "$REL" > CURRENT_RELEASE || die "cannot write CURRENT_RELEASE"
 
-log "restart via systemd (preserves SMS/Reminder unit overrides)"
-if command -v systemctl >/dev/null 2>&1; then
-  sudo systemctl restart asa-physio
-else
-  die "systemctl not available — refusing ops/serve.sh (would bypass SMS safety overrides)"
-fi
+log "restart via systemd (does not alter SMS/Reminder unit settings)"
+sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
 
 sleep 2
 PORT="${PORT:-8080}"
@@ -209,9 +243,11 @@ curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT}/booking" | gr
   || die "booking page not 200"
 
 echo "✔ pinned production deploy ok"
+echo "   recorded_head=${HEAD_SHA}"
+echo "   recorded_service_state=${SERVICE_STATE}"
 echo "   app_sha=${REQUIRED_SHA}"
 echo "   script_sha=${SCRIPT_SOURCE_SHA}"
 echo "   schema_migrations=${POST_MIG}"
 echo "   backup=${BACKUP}"
 echo "   release=${REL}"
-echo "   note: SMS_PROVIDER/NOTIFY remain webhook; REMINDER_BACKGROUND=0 (unit overrides)"
+echo "   note: SMS_PROVIDER/NOTIFY remain webhook; REMINDER_BACKGROUND=0 (proven from unit+EnvironmentFile)"
