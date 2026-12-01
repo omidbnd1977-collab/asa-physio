@@ -82,6 +82,47 @@ class TestSmsIrProvider:
         assert captured["json"]["messageText"] == "سلام آزمون"
         assert captured["json"]["mobiles"] == ["09121111111"]
 
+    def test_smsir_read_timeout_is_uncertain(self, monkeypatch):
+        def timeout(*a, **k):
+            request = httpx.Request("POST", "https://api.sms.ir/test")
+            raise httpx.ReadTimeout("read timed out", request=request)
+
+        monkeypatch.setattr(sms.httpx, "post", timeout)
+        with pytest.raises(sms.SMSDeliveryUncertain, match="ReadTimeout"):
+            sms._smsir_post("https://api.sms.ir/test")
+
+    def test_smsir_http_500_is_uncertain(self, monkeypatch):
+        def server_error(url, **kwargs):
+            return httpx.Response(
+                500,
+                request=httpx.Request("POST", url),
+            )
+
+        monkeypatch.setattr(sms.httpx, "post", server_error)
+        with pytest.raises(sms.SMSDeliveryUncertain, match="HTTP 500"):
+            sms._smsir_post("https://api.sms.ir/test")
+
+    def test_smsir_http_401_remains_definite_error(self, monkeypatch):
+        def unauthorized(url, **kwargs):
+            return httpx.Response(
+                401,
+                request=httpx.Request("POST", url),
+            )
+
+        monkeypatch.setattr(sms.httpx, "post", unauthorized)
+        with pytest.raises(httpx.HTTPStatusError):
+            sms._smsir_post("https://api.sms.ir/test")
+
+    def test_smsir_connect_error_remains_definite(self, monkeypatch):
+        def connection_error(*a, **k):
+            request = httpx.Request("POST", "https://api.sms.ir/test")
+            raise httpx.ConnectError("connection failed", request=request)
+
+        monkeypatch.setattr(sms.httpx, "post", connection_error)
+        with pytest.raises(httpx.ConnectError):
+            sms._smsir_post("https://api.sms.ir/test")
+
+
     def test_rejects_logical_failure_status(self, monkeypatch):
         monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
         monkeypatch.setattr(settings, "SMS_SENDER", "300000000000")
@@ -633,7 +674,75 @@ class TestAdminAlertConcurrencyAndClaim:
             repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid])[0]["status"] == "sent"
         )
 
-    def test_stale_sending_is_reclaimed_and_retried(self, monkeypatch):
+    def test_success_finalization_records_cost_once(self, monkeypatch):
+        appt = self._patient_appt()
+        mid = sms.ensure_admin_appointment("09127776655", "نوبت", appt["id"])
+
+        claimed = sms.claim_for_send(mid)
+        assert claimed is not None
+
+        sms._finalize_sms_success(mid, claimed, "smsir", 1)
+
+        reference = f"sms_message:{mid}"
+        rows = repo.select(
+            SYSTEM,
+            "cost_events",
+            where="resource = ? AND reference = ?",
+            params=[sms.RESOURCE, reference],
+        )
+        assert len(rows) == 1
+
+        # Simulate a repeated finalization after a recovered worker.
+        repo.update(
+            SYSTEM,
+            "sms_messages",
+            {"status": "sending"},
+            where="id = ?",
+            params=[mid],
+        )
+        sms._finalize_sms_success(mid, claimed, "smsir", 1)
+
+        rows = repo.select(
+            SYSTEM,
+            "cost_events",
+            where="resource = ? AND reference = ?",
+            params=[sms.RESOURCE, reference],
+        )
+        assert len(rows) == 1
+        message = repo.select(
+            SYSTEM, "sms_messages", where="id = ?", params=[mid]
+        )[0]
+        assert message["status"] == "sent"
+
+    def test_finalize_failure_marks_uncertain_without_resending(self, monkeypatch):
+        appt = self._patient_appt()
+        monkeypatch.setattr(settings, "SMS_PROVIDER", "smsir")
+        monkeypatch.setattr(settings, "ADMIN_NOTIFICATION_PHONE", "09127776655")
+        monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
+        monkeypatch.setattr(settings, "SMS_SENDER", "300000000000")
+
+        calls = {"n": 0}
+
+        def successful_post(*a, **k):
+            calls["n"] += 1
+            return _smsir_ok()
+
+        def failed_finalize(*a, **k):
+            raise RuntimeError("simulated accounting failure")
+
+        monkeypatch.setattr(sms.httpx, "post", successful_post)
+        monkeypatch.setattr(sms, "_finalize_sms_success", failed_finalize)
+
+        mid = sms.ensure_admin_appointment("09127776655", "نوبت", appt["id"])
+        assert sms.deliver(mid, attempts=1) is False
+        row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid])[0]
+        assert row["status"] == "uncertain"
+        assert calls["n"] == 1
+
+        assert sms.deliver(mid, attempts=1) is False
+        assert calls["n"] == 1
+
+    def test_stale_sending_becomes_uncertain_and_is_not_retried(self, monkeypatch):
         appt = self._patient_appt()
         monkeypatch.setattr(settings, "SMS_PROVIDER", "smsir")
         monkeypatch.setattr(settings, "ADMIN_NOTIFICATION_PHONE", "09127776655")
@@ -659,11 +768,16 @@ class TestAdminAlertConcurrencyAndClaim:
             where="id = ?",
             params=[mid],
         )
+
         out = sms.retry_failed(limit=5)
-        assert out["retried"] == 1 and out["sent"] == 1
-        assert calls["n"] == 1
+        assert out == {"retried": 0, "sent": 0, "failed": 0}
+        assert calls["n"] == 0
         row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid])[0]
-        assert row["status"] == "sent"
+        assert row["status"] == "uncertain"
+
+        # Direct delivery attempts must also leave uncertain rows untouched.
+        assert sms.deliver(mid) is False
+        assert calls["n"] == 0
 
     def test_failed_alert_retries_same_row(self, monkeypatch):
         appt = self._patient_appt()

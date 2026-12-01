@@ -206,7 +206,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "telegram" in (bad.stderr + bad.stdout)
 
     good = subprocess.run(
-        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021"],
+        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
         cwd=ROOT,
         env=seed_env,
         capture_output=True,
@@ -219,6 +219,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "0019" in out
     assert "0020" in out
     assert "0021" in out
+    assert "0022" in out
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()

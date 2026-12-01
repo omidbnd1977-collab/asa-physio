@@ -580,7 +580,7 @@ def admin_home():
         "patients": scalar("SELECT COUNT(*) FROM patients"),
         "sms_sent": scalar("SELECT COUNT(*) FROM sms_messages WHERE status='sent'"),
         "sms_bad": scalar("SELECT COUNT(*) FROM sms_messages WHERE status IN"
-                          " ('failed','skipped_budget')"),
+                          " ('failed','skipped_budget','uncertain')"),
         "requests_open": scalar("SELECT COUNT(*) FROM site_requests WHERE handled = 0"),
         "month_cost": round(dbm.month_cost_usd(conn), 3),
         "budget": settings.SMS_BUDGET_MONTHLY_USD,
