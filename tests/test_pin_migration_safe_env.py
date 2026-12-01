@@ -118,9 +118,13 @@ def test_settings_import_accepts_webhook_overrides_with_telegram_in_parent_value
 
 
 def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
-    """End-to-end: python -m api.db --only 0018,0019 boots Settings under webhook overlays."""
+    """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
+
+    Seed stops at 0017 so 0018..0021 are pending. The good path allowlists all four;
+    Production pin still documents ALLOWED_MIG_VERSIONS=0018,0019 separately.
+    """
     db_path = tmp_path / "mig.db"
-    # Seed through 0017 so only 0018/0019 are pending (same gate as pin deploy).
+    # Seed through 0017 so 0018+ are pending for the --only allowlist exercise.
     seed = textwrap.dedent(
         f"""
         import hashlib, sqlite3, pathlib, sys
@@ -202,7 +206,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "telegram" in (bad.stderr + bad.stdout)
 
     good = subprocess.run(
-        [PYTHON, "-m", "api.db", "--only", "0018,0019"],
+        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021"],
         cwd=ROOT,
         env=seed_env,
         capture_output=True,
@@ -210,7 +214,11 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
         check=False,
     )
     assert good.returncode == 0, good.stderr
-    assert "0018" in good.stdout or "applied" in good.stdout.lower()
+    out = good.stdout
+    assert "0018" in out
+    assert "0019" in out
+    assert "0020" in out
+    assert "0021" in out
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()

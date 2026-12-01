@@ -498,6 +498,8 @@ def send_smsir_for_message(msg: dict) -> None:
     Templated kinds must not silently fall back to free-text bulk — incomplete
     patient/appointment rows fail the delivery attempt so retry can surface the error.
     """
+    if not _row_live_eligible(msg):
+        raise RuntimeError("sms.ir blocked: sms_messages row is not live_eligible")
     kind = msg.get("kind") or ""
     if not kind_may_use_smsir(kind):
         raise RuntimeError(f"sms.ir kind {kind!r} is not allowlisted")
@@ -564,6 +566,14 @@ def _patient_has_service_sms_consent(patient_id: int) -> bool:
     return bool(rows and rows[0].get("sms_service_consent", 0))
 
 
+def _row_live_eligible(row: dict | None) -> bool:
+    """Fail-closed: only explicit 1/true may use deliver/retry/live provider paths."""
+    if not row:
+        return False
+    value = row.get("live_eligible", 0)
+    return value == 1 or value is True
+
+
 def queue(
     phone: str,
     body: str,
@@ -586,6 +596,7 @@ def queue(
             "kind": kind,
             "body": body[:600],
             "provider": settings.SMS_PROVIDER,
+            "live_eligible": 1,
             "updated_at": now,
         },
     )
@@ -596,36 +607,41 @@ def ensure_admin_appointment(
     body: str,
     appointment_id: int,
 ) -> int:
-    """Insert one pending admin_appointment row, or return the existing id.
+    """Insert one live_eligible admin_appointment row, or return the existing live id.
 
-    Relies on ``idx_sms_admin_appointment_unique`` + ``ON CONFLICT DO NOTHING``.
+    Uniqueness is ``idx_sms_admin_appointment_live_unique`` (live_eligible=1 only).
+    Frozen pre-activation rows (live_eligible=0) are never updated, deleted, or returned;
+    a new eligible row may coexist for the same appointment.
     """
     now = _now()
     with repo.tx() as conn:
         conn.execute(
             "INSERT INTO sms_messages("
             " patient_id, appointment_id, phone, kind, body, status, provider,"
-            " attempts, last_error, sent_at, created_at, updated_at)"
-            " VALUES (NULL, ?, ?, 'admin_appointment', ?, 'pending', ?, 0, '', NULL, ?, ?)"
+            " attempts, last_error, sent_at, created_at, updated_at, live_eligible)"
+            " VALUES (NULL, ?, ?, 'admin_appointment', ?, 'pending', ?, 0, '', NULL, ?, ?, 1)"
             " ON CONFLICT(appointment_id)"
-            " WHERE kind = 'admin_appointment' AND appointment_id IS NOT NULL"
+            " WHERE kind = 'admin_appointment'"
+            "   AND appointment_id IS NOT NULL"
+            "   AND live_eligible = 1"
             " DO NOTHING",
             (appointment_id, phone, body[:600], settings.SMS_PROVIDER, now, now),
         )
         row = conn.execute(
-            "SELECT id FROM sms_messages WHERE appointment_id = ? AND kind = 'admin_appointment'",
+            "SELECT id FROM sms_messages"
+            " WHERE appointment_id = ? AND kind = 'admin_appointment' AND live_eligible = 1",
             (appointment_id,),
         ).fetchone()
     if not row:
-        raise RuntimeError("admin_appointment row missing after upsert")
+        raise RuntimeError("admin_appointment live row missing after upsert")
     return int(row["id"])
 
 
 def claim_for_send(message_id: int) -> dict | None:
     """Atomically take a pending/failed (or stale sending) row for delivery.
 
-    Returns the claimed row, or ``None`` if another worker holds a fresh claim
-    or the message is already ``sent``.
+    Returns the claimed row, or ``None`` if another worker holds a fresh claim,
+    the message is already ``sent``, or the row is not live_eligible.
     """
     now = _now()
     stale = _stale_before()
@@ -633,7 +649,7 @@ def claim_for_send(message_id: int) -> dict | None:
         cur = conn.execute(
             "UPDATE sms_messages"
             " SET status = 'sending', updated_at = ?, last_error = ''"
-            " WHERE id = ? AND ("
+            " WHERE id = ? AND live_eligible = 1 AND ("
             "   status IN ('pending', 'failed')"
             "   OR (status = 'sending' AND updated_at < ?)"
             " )",
@@ -653,6 +669,9 @@ def deliver(message_id: int, *, attempts: int = 2) -> bool:
         return True
     if rows[0]["status"] == "logged":
         # Local file sink only — not a live delivery; do not reclaim/retry as sent.
+        return False
+    # Pre-activation backlog: never send and never mutate status/attempts/body.
+    if not _row_live_eligible(rows[0]):
         return False
     patient_id = rows[0].get("patient_id")
     if patient_id is not None and not _patient_has_service_sms_consent(patient_id):
@@ -816,7 +835,10 @@ def retry_failed(limit: int = 20) -> dict[str, int]:
     rows = repo.select(
         SYSTEM,
         "sms_messages",
-        where=("(status = 'failed' OR (status = 'sending' AND updated_at < ?)) AND attempts < 10"),
+        where=(
+            "live_eligible = 1 AND "
+            "(status = 'failed' OR (status = 'sending' AND updated_at < ?)) AND attempts < 10"
+        ),
         params=[stale],
         order_by="created_at",
         limit=limit,

@@ -116,6 +116,7 @@ class TestSmsIrCentralSendGuards:
                     "body": "x",
                     "patient_id": None,
                     "appointment_id": None,
+                    "live_eligible": 1,
                 }
             )
 
