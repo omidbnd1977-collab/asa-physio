@@ -196,7 +196,15 @@ python3 work/build_pages.py >/dev/null
 python3 build_static.py
 
 log "migrate only ${ALLOWED_MIG_VERSIONS}"
-python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"
+# .env.production may still list go-live values (e.g. NOTIFY_PROVIDER=telegram).
+# api.config.Settings reads os.environ at import and rejects telegram in production.
+# Override ONLY this migrate child process — never rewrite .env.production or the
+# systemd unit (SMS/Reminder stay webhook/0 for the running service).
+env \
+  NOTIFY_PROVIDER=webhook \
+  SMS_PROVIDER=webhook \
+  REMINDER_BACKGROUND=0 \
+  python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"
 POST_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 [[ "$POST_MIG" == "$EXPECTED_MIG_COUNT" ]] || die \
   "schema_migrations after migrate is ${POST_MIG}, expected ${EXPECTED_MIG_COUNT}"
