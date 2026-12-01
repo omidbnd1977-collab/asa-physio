@@ -17,6 +17,14 @@ REQUIRED_SMS = {
     "REMINDER_BACKGROUND": "0",
 }
 
+# Child-process overrides for `python -m api.db` during pin deploy.
+# Must match REQUIRED_SMS; kept separate so tests can assert both surfaces.
+PIN_MIGRATE_SAFE_ENV = {
+    "NOTIFY_PROVIDER": "webhook",
+    "SMS_PROVIDER": "webhook",
+    "REMINDER_BACKGROUND": "0",
+}
+
 RELEASE_REQUIRED_DIRS = ("api", "migrations", "public")
 RELEASE_REQUIRED_FILES = ("build_static.py", "GIT_SHA", "SCRIPT_SOURCE_SHA")
 
@@ -177,6 +185,16 @@ def verify_release_snapshot(reldir: Path) -> None:
             raise FileNotFoundError(f"release incomplete: missing file {name}")
         if path.stat().st_size <= 0:
             raise RuntimeError(f"release incomplete: empty file {name}")
+
+
+def migrate_safe_environ(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return env for a pin-migrate subprocess: base copy + webhook/0 overlays.
+
+    Does not mutate ``base`` or any on-disk env file.
+    """
+    out = dict(base or {})
+    out.update(PIN_MIGRATE_SAFE_ENV)
+    return out
 
 
 def select_latest_ok_backup_bundle(backup_dir: Path) -> Path:

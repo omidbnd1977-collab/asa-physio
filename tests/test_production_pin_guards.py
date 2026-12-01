@@ -122,3 +122,8 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "asa-*.db.gz" not in text
     # Pin deploy must disable retention prune of prior backups.
     assert "BACKUP_KEEP=0" in text
+    # Migrate child must override go-live env (e.g. telegram) without editing .env.
+    assert "NOTIFY_PROVIDER=webhook" in text
+    assert "SMS_PROVIDER=webhook" in text
+    assert "REMINDER_BACKGROUND=0" in text
+    assert "python3 -m api.db --only" in text
