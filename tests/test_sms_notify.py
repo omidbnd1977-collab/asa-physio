@@ -964,7 +964,7 @@ class TestSmsIrVerifyTemplates:
             == 0
         )
 
-        # Legacy pending row must be failed (not retried, not logged as delivered).
+        # Pre-activation backlog (live_eligible=0): do not send and do not mutate.
         orphan = repo.insert(
             SYSTEM,
             "sms_messages",
@@ -976,10 +976,31 @@ class TestSmsIrVerifyTemplates:
                 "body": "legacy",
                 "provider": "smsir",
                 "status": "pending",
+                "live_eligible": 0,
             },
         )
         assert sms.deliver(orphan) is False
-        row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[orphan], limit=1)[0]
+        frozen = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[orphan], limit=1)[0]
+        assert frozen["status"] == "pending"
+        assert frozen["attempts"] == 0
+        assert calls == []
+        # Post-activation row without consent: suppress (mutate) and never send.
+        no_consent = repo.insert(
+            SYSTEM,
+            "sms_messages",
+            {
+                "patient_id": pid,
+                "appointment_id": appt["id"],
+                "phone": "09121110003",
+                "kind": "booked",
+                "body": "no-consent",
+                "provider": "smsir",
+                "status": "pending",
+                "live_eligible": 1,
+            },
+        )
+        assert sms.deliver(no_consent) is False
+        row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[no_consent], limit=1)[0]
         assert row["status"] == "failed"
         assert "suppressed: no recorded service SMS consent" in row["last_error"]
         assert calls == []

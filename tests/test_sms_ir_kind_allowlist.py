@@ -144,6 +144,7 @@ class TestSmsIrKindAllowlist:
                     "body": "x",
                     "patient_id": None,
                     "appointment_id": None,
+                    "live_eligible": 1,
                 }
             )
 
@@ -160,6 +161,7 @@ class TestSmsIrKindAllowlist:
                     "body": "x",
                     "patient_id": None,
                     "appointment_id": aid,
+                    "live_eligible": 1,
                 }
             )
 
@@ -272,6 +274,7 @@ class TestSmsIrKindAllowlist:
                     "body": "promo",
                     "patient_id": None,
                     "appointment_id": None,
+                    "live_eligible": 1,
                 }
             )
 
@@ -285,5 +288,6 @@ class TestSmsIrKindAllowlist:
                     "body": "x",
                     "patient_id": None,
                     "appointment_id": None,
+                    "live_eligible": 1,
                 }
             )
