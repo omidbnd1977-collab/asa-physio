@@ -268,6 +268,107 @@ class TestPreliveLiveEligibleFreeze:
         assert len(calls) == 1
 
 
+class TestAdminEnsureBesideFrozenRow:
+    def test_ensure_creates_eligible_beside_frozen_and_only_new_sends(self, monkeypatch):
+        calls = _arm_smsir(monkeypatch)
+        pid = _insert_patient()
+        aid = _insert_appt(pid)
+        now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        frozen_id = repo.insert(
+            SYSTEM,
+            "sms_messages",
+            {
+                "patient_id": None,
+                "appointment_id": aid,
+                "phone": "09127776655",
+                "kind": "admin_appointment",
+                "body": "frozen-admin-body",
+                "status": "failed",
+                "provider": "webhook",
+                "attempts": 2,
+                "last_error": "old-admin",
+                "live_eligible": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+        frozen_before = _snapshot_row(frozen_id)
+
+        live_id = sms.ensure_admin_appointment("09127776655", "admin after go-live", aid)
+        assert live_id != frozen_id
+        live_row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[live_id], limit=1)[0]
+        assert live_row["live_eligible"] == 1
+        assert live_row["status"] == "pending"
+
+        assert sms.deliver(live_id) is True
+        assert calls  # only the new row reached mock SMS.ir
+        assert _snapshot_row(frozen_id) == frozen_before
+        assert sms.deliver(frozen_id) is False
+        assert _snapshot_row(frozen_id) == frozen_before
+
+        again = sms.ensure_admin_appointment("09127776655", "admin after go-live again", aid)
+        assert again == live_id
+        calls.clear()
+        assert sms.deliver(again) is True  # already sent → True, no new HTTP
+        assert calls == []
+
+        rows = repo.select(
+            SYSTEM,
+            "sms_messages",
+            where="appointment_id = ? AND kind = 'admin_appointment'",
+            params=[aid],
+        )
+        assert len(rows) == 2
+        assert {r["live_eligible"] for r in rows} == {0, 1}
+
+    def test_retry_skips_frozen_but_retries_eligible_failed(self, monkeypatch):
+        calls = _arm_smsir(monkeypatch)
+        pid = _insert_patient()
+        aid = _insert_appt(pid)
+        now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        frozen_id = repo.insert(
+            SYSTEM,
+            "sms_messages",
+            {
+                "patient_id": None,
+                "appointment_id": aid,
+                "phone": "09127776655",
+                "kind": "admin_appointment",
+                "body": "frozen-retry",
+                "status": "failed",
+                "provider": "webhook",
+                "attempts": 1,
+                "last_error": "old",
+                "live_eligible": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+        frozen_before = _snapshot_row(frozen_id)
+        live_id = sms.ensure_admin_appointment("09127776655", "eligible fail then retry", aid)
+        repo.update(
+            SYSTEM,
+            "sms_messages",
+            {
+                "status": "failed",
+                "attempts": 1,
+                "last_error": "transient",
+                "updated_at": now,
+            },
+            where="id = ?",
+            params=[live_id],
+        )
+
+        out = sms.retry_failed(limit=20)
+        assert out["retried"] == 1
+        assert out["sent"] == 1
+        assert calls  # eligible retried
+        assert _snapshot_row(frozen_id) == frozen_before
+        live = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[live_id], limit=1)[0]
+        assert live["status"] == "sent"
+        assert live["live_eligible"] == 1
+
+
 class TestMigration0020LiveEligible:
     def test_raw_insert_defaults_live_eligible_zero(self):
         """After 0020, omitting live_eligible yields 0 (fail-closed backlog shape)."""
@@ -332,7 +433,72 @@ class TestMigration0020LiveEligible:
                 for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
             }
             assert "0020" in versions
+            assert "0021" in versions
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sms_messages)").fetchall()}
             assert "live_eligible" in cols
+            idx = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                ).fetchall()
+            }
+            assert "idx_sms_admin_appointment_live_unique" in idx
+            assert "idx_sms_admin_appointment_unique" not in idx
+        finally:
+            conn.close()
+
+    def test_migrate_0021_from_prior_unique_index_on_temp_db(self, tmp_path):
+        """Apply through 0020 (old unique index), then 0021 swaps index without row rewrites."""
+        import hashlib
+
+        db_path = tmp_path / "migrate-0021.sqlite"
+        src = ROOT / "migrations"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations("
+            "version TEXT PRIMARY KEY, checksum TEXT NOT NULL, "
+            "applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"
+        )
+        try:
+            for path in sorted(src.glob("*.sql")):
+                if path.name[:4] > "0020":
+                    continue
+                body = path.read_text(encoding="utf-8")
+                conn.executescript(body)
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
+                    (path.name[:4], hashlib.sha256(body.encode()).hexdigest()),
+                )
+            conn.commit()
+            versions = {
+                r["version"]
+                for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            assert {"0018", "0019", "0020"} <= versions
+            idx_names = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            assert "idx_sms_admin_appointment_unique" in idx_names
+
+            body21 = (src / "0021_sms_admin_live_unique.sql").read_text(encoding="utf-8")
+            conn.executescript(body21)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, checksum) VALUES (?, ?)",
+                ("0021", hashlib.sha256(body21.encode()).hexdigest()),
+            )
+            conn.commit()
+            idx2 = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            assert "idx_sms_admin_appointment_unique" not in idx2
+            assert "idx_sms_admin_appointment_live_unique" in idx2
+            assert conn.execute("SELECT COUNT(*) AS c FROM sms_messages").fetchone()["c"] == 0
         finally:
             conn.close()

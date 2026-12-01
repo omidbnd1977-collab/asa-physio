@@ -607,10 +607,11 @@ def ensure_admin_appointment(
     body: str,
     appointment_id: int,
 ) -> int:
-    """Insert one pending admin_appointment row, or return the existing id.
+    """Insert one live_eligible admin_appointment row, or return the existing live id.
 
-    Relies on ``idx_sms_admin_appointment_unique`` + ``ON CONFLICT DO NOTHING``.
-    New inserts are live_eligible=1; pre-migration rows stay 0 and cannot be sent.
+    Uniqueness is ``idx_sms_admin_appointment_live_unique`` (live_eligible=1 only).
+    Frozen pre-activation rows (live_eligible=0) are never updated, deleted, or returned;
+    a new eligible row may coexist for the same appointment.
     """
     now = _now()
     with repo.tx() as conn:
@@ -620,16 +621,19 @@ def ensure_admin_appointment(
             " attempts, last_error, sent_at, created_at, updated_at, live_eligible)"
             " VALUES (NULL, ?, ?, 'admin_appointment', ?, 'pending', ?, 0, '', NULL, ?, ?, 1)"
             " ON CONFLICT(appointment_id)"
-            " WHERE kind = 'admin_appointment' AND appointment_id IS NOT NULL"
+            " WHERE kind = 'admin_appointment'"
+            "   AND appointment_id IS NOT NULL"
+            "   AND live_eligible = 1"
             " DO NOTHING",
             (appointment_id, phone, body[:600], settings.SMS_PROVIDER, now, now),
         )
         row = conn.execute(
-            "SELECT id FROM sms_messages WHERE appointment_id = ? AND kind = 'admin_appointment'",
+            "SELECT id FROM sms_messages"
+            " WHERE appointment_id = ? AND kind = 'admin_appointment' AND live_eligible = 1",
             (appointment_id,),
         ).fetchone()
     if not row:
-        raise RuntimeError("admin_appointment row missing after upsert")
+        raise RuntimeError("admin_appointment live row missing after upsert")
     return int(row["id"])
 
 
