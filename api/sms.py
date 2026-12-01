@@ -337,6 +337,35 @@ def _smsir_headers() -> dict[str, str]:
     }
 
 
+class SMSDeliveryUncertain(RuntimeError):
+    """The provider may have accepted the SMS, but confirmation was lost."""
+
+
+def _smsir_post(url: str, **kwargs):
+    """POST to SMS.ir while distinguishing definite rejection from ambiguity."""
+    try:
+        response = httpx.post(url, **kwargs)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # No connection was established: safe to classify as a definite failure.
+        raise
+    except httpx.TransportError as exc:
+        # Read/write timeout or protocol failure may happen after provider acceptance.
+        raise SMSDeliveryUncertain(
+            f"sms.ir transport outcome is uncertain: {type(exc).__name__}"
+        ) from exc
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if response.status_code >= 500:
+            raise SMSDeliveryUncertain(
+                f"sms.ir server response is ambiguous: HTTP {response.status_code}"
+            ) from exc
+        raise
+
+    return response
+
+
 def send_smsir_verify(
     phone: str,
     template_id: int,
@@ -375,7 +404,7 @@ def send_smsir_verify(
         raise RuntimeError("sms.ir verify parameters are empty")
     # Re-validate every value before the HTTP call.
     safe_params = [verify_param(p["name"], p["value"]) for p in parameters]
-    r = httpx.post(
+    r = _smsir_post(
         "https://api.sms.ir/v1/send/verify",
         headers=_smsir_headers(),
         json={
@@ -385,11 +414,10 @@ def send_smsir_verify(
         },
         timeout=10.0,
     )
-    r.raise_for_status()
     try:
         payload = r.json()
     except ValueError as exc:
-        raise RuntimeError("sms.ir verify returned non-JSON body") from exc
+        raise SMSDeliveryUncertain("sms.ir verify returned non-JSON body") from exc
     status = payload.get("status")
     if status != 1:
         raise RuntimeError(f"sms.ir verify status {status}: {payload.get('message') or 'error'}")
@@ -435,7 +463,7 @@ def send_smsir(
     mobile = normalize_mobile(phone)
     if not mobile:
         raise RuntimeError("SMS recipient phone is empty")
-    r = httpx.post(
+    r = _smsir_post(
         "https://api.sms.ir/v1/send/bulk",
         headers=_smsir_headers(),
         json={
@@ -445,11 +473,10 @@ def send_smsir(
         },
         timeout=10.0,
     )
-    r.raise_for_status()
     try:
         payload = r.json()
     except ValueError as exc:
-        raise RuntimeError("sms.ir returned non-JSON body") from exc
+        raise SMSDeliveryUncertain("sms.ir returned non-JSON body") from exc
     status = payload.get("status")
     if status != 1:
         raise RuntimeError(f"sms.ir status {status}: {payload.get('message') or 'error'}")
@@ -638,27 +665,84 @@ def ensure_admin_appointment(
 
 
 def claim_for_send(message_id: int) -> dict | None:
-    """Atomically take a pending/failed (or stale sending) row for delivery.
-
-    Returns the claimed row, or ``None`` if another worker holds a fresh claim,
-    the message is already ``sent``, or the row is not live_eligible.
-    """
+    """Atomically claim only pending/failed rows; never reclaim a sending row."""
     now = _now()
-    stale = _stale_before()
     with repo.tx() as conn:
         cur = conn.execute(
             "UPDATE sms_messages"
             " SET status = 'sending', updated_at = ?, last_error = ''"
-            " WHERE id = ? AND live_eligible = 1 AND ("
-            "   status IN ('pending', 'failed')"
-            "   OR (status = 'sending' AND updated_at < ?)"
-            " )",
-            (now, message_id, stale),
+            " WHERE id = ? AND live_eligible = 1"
+            " AND status IN ('pending', 'failed')",
+            (now, message_id),
         )
         if cur.rowcount != 1:
             return None
         row = conn.execute("SELECT * FROM sms_messages WHERE id = ?", (message_id,)).fetchone()
     return dict(row) if row else None
+
+
+def _finalize_sms_success(message_id: int, msg: dict, provider: str, attempt: int) -> None:
+    """Atomically record SMS cost and mark the message sent."""
+    unit, cap, _ = budget.CATALOG[RESOURCE]
+    month = budget.month_key()
+    cost = unit
+    reference = f"sms_message:{message_id}"
+    now = _now()
+    alert = False
+
+    with repo.tx() as conn:
+        row = conn.execute(
+            "SELECT status FROM sms_messages WHERE id = ?",
+            (message_id,),
+        ).fetchone()
+
+        if not row or row["status"] != "sending":
+            raise RuntimeError("SMS claim changed before success finalization")
+
+        before = float(
+            conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS total "
+                "FROM cost_events WHERE resource = ? AND month = ?",
+                (RESOURCE, month),
+            ).fetchone()["total"]
+        )
+
+        inserted = (
+            conn.execute(
+                "INSERT OR IGNORE INTO cost_events "
+                "(resource, units, unit_cost, cost_usd, month, reference) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (RESOURCE, 1.0, unit, cost, month, reference),
+            ).rowcount
+            == 1
+        )
+
+        cur = conn.execute(
+            "UPDATE sms_messages SET "
+            "status = 'sent', sent_at = ?, attempts = ?, last_error = '', "
+            "provider = ?, updated_at = ? "
+            "WHERE id = ? AND status = 'sending' AND live_eligible = 1",
+            (now, attempt, provider, now, message_id),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("SMS success status update affected no row")
+
+        threshold = cap * settings.BUDGET_ALERT_AT
+        alert = inserted and before < threshold <= before + cost
+
+    if alert:
+        try:
+            tracking.notify(
+                "budget_alert",
+                f"{RESOURCE} crossed {int(settings.BUDGET_ALERT_AT * 100)}% of its monthly cap",
+                resource=RESOURCE,
+                spent_usd=round(before + cost, 4),
+                cap_usd=cap,
+            )
+        except Exception as exc:  # noqa: BLE001
+            warn("sms.budget_alert_failed", exc_type=type(exc).__name__)
+
+    info("cost.recorded", resource=RESOURCE, units=1.0, cost_usd=round(cost, 6))
 
 
 def deliver(message_id: int, *, attempts: int = 2) -> bool:
@@ -673,6 +757,25 @@ def deliver(message_id: int, *, attempts: int = 2) -> bool:
     # Pre-activation backlog: never send and never mutate status/attempts/body.
     if not _row_live_eligible(rows[0]):
         return False
+
+    # A stale sending row may already have reached the provider. Never resend it.
+    if rows[0]["status"] == "sending" and rows[0]["updated_at"] < _stale_before():
+        repo.update(
+            SYSTEM,
+            "sms_messages",
+            {
+                "status": "uncertain",
+                "last_error": "stale sending claim: provider outcome unknown",
+                "updated_at": _now(),
+            },
+            where="id = ? AND live_eligible = 1 AND status = 'sending'",
+            params=[message_id],
+        )
+        return False
+
+    if rows[0]["status"] == "uncertain":
+        return False
+
     patient_id = rows[0].get("patient_id")
     if patient_id is not None and not _patient_has_service_sms_consent(patient_id):
         # Suppress legacy/pending messages too; do not retry them if consent is
@@ -744,56 +847,92 @@ def deliver(message_id: int, *, attempts: int = 2) -> bool:
                 _send_file(msg["phone"], msg["body"])
             else:
                 send(msg["phone"], msg["body"])
-            if sink_only:
-                repo.update(
-                    SYSTEM,
-                    "sms_messages",
-                    {
-                        "status": "logged",
-                        "sent_at": None,
-                        "attempts": msg["attempts"] + i + 1,
-                        "last_error": "sms.ir skipped: kind not allowlisted (local file sink only)",
-                        "provider": "file",
-                        "updated_at": _now(),
-                    },
-                    where="id = ?",
-                    params=[message_id],
-                )
-                info(
-                    "sms.logged_local",
-                    sms_kind=kind,
-                    provider="file",
-                    to=fingerprint(msg["phone"]),
-                    smsir_allowlisted=False,
-                )
-                return False
-            budget.record(RESOURCE, 1.0)
+
+        except SMSDeliveryUncertain as exc:
+            last_err = f"{type(exc).__name__}: {exc}"[:400]
             repo.update(
                 SYSTEM,
                 "sms_messages",
                 {
-                    "status": "sent",
-                    "sent_at": _now(),
+                    "status": "uncertain",
                     "attempts": msg["attempts"] + i + 1,
-                    "last_error": "",
+                    "last_error": last_err,
                     "provider": effective_provider,
+                    "updated_at": _now(),
+                },
+                where="id = ? AND status = 'sending'",
+                params=[message_id],
+            )
+            warn("sms.delivery_uncertain", kind=kind, provider=effective_provider)
+            return False
+
+        except Exception as exc:  # noqa: BLE001 — definite gateway failures may be retried
+            last_err = f"{type(exc).__name__}: {exc}"[:400]
+            warn("sms.attempt_failed", kind=kind, attempt=i + 1, exc_type=type(exc).__name__)
+            continue
+
+        if sink_only:
+            repo.update(
+                SYSTEM,
+                "sms_messages",
+                {
+                    "status": "logged",
+                    "sent_at": None,
+                    "attempts": msg["attempts"] + i + 1,
+                    "last_error": "sms.ir skipped: kind not allowlisted (local file sink only)",
+                    "provider": "file",
                     "updated_at": _now(),
                 },
                 where="id = ?",
                 params=[message_id],
             )
             info(
-                "sms.sent",
+                "sms.logged_local",
                 sms_kind=kind,
-                provider=effective_provider,
+                provider="file",
                 to=fingerprint(msg["phone"]),
-                via_verify=bool(use_smsir and kind in VERIFY_TEMPLATES),
-                smsir_allowlisted=use_smsir,
+                smsir_allowlisted=False,
             )
-            return True
-        except Exception as exc:  # noqa: BLE001 — gateway failures are expected
-            last_err = f"{type(exc).__name__}: {exc}"[:400]
-            warn("sms.attempt_failed", kind=kind, attempt=i + 1, exc_type=type(exc).__name__)
+            return False
+
+        # Provider accepted the request. Never retry a DB finalization failure.
+        try:
+            _finalize_sms_success(
+                message_id,
+                msg,
+                effective_provider,
+                msg["attempts"] + i + 1,
+            )
+        except Exception as exc:  # noqa: BLE001 — provider may already have accepted SMS
+            last_err = f"success finalization failed: {type(exc).__name__}: {exc}"[:400]
+            try:
+                repo.update(
+                    SYSTEM,
+                    "sms_messages",
+                    {
+                        "status": "uncertain",
+                        "last_error": last_err,
+                        "provider": effective_provider,
+                        "updated_at": _now(),
+                    },
+                    where="id = ? AND status = 'sending'",
+                    params=[message_id],
+                )
+            except Exception as mark_exc:  # noqa: BLE001
+                warn("sms.uncertain_mark_failed", exc_type=type(mark_exc).__name__)
+
+            warn("sms.finalization_uncertain", kind=kind, provider=effective_provider)
+            return False
+
+        info(
+            "sms.sent",
+            sms_kind=kind,
+            provider=effective_provider,
+            to=fingerprint(msg["phone"]),
+            via_verify=bool(use_smsir and kind in VERIFY_TEMPLATES),
+            smsir_allowlisted=use_smsir,
+        )
+        return True
 
     repo.update(
         SYSTEM,
@@ -832,14 +971,23 @@ def send_now(
 
 def retry_failed(limit: int = 20) -> dict[str, int]:
     stale = _stale_before()
+
+    # A stale in-flight request may have been accepted by the gateway.
+    # Freeze it as uncertain; only definite failures are safe to retry.
+    with repo.tx() as conn:
+        conn.execute(
+            "UPDATE sms_messages"
+            " SET status = 'uncertain',"
+            " last_error = 'stale sending claim: provider outcome unknown',"
+            " updated_at = ?"
+            " WHERE live_eligible = 1 AND status = 'sending' AND updated_at < ?",
+            (_now(), stale),
+        )
+
     rows = repo.select(
         SYSTEM,
         "sms_messages",
-        where=(
-            "live_eligible = 1 AND "
-            "(status = 'failed' OR (status = 'sending' AND updated_at < ?)) AND attempts < 10"
-        ),
-        params=[stale],
+        where="live_eligible = 1 AND status = 'failed' AND attempts < 10",
         order_by="created_at",
         limit=limit,
     )
