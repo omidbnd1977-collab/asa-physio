@@ -681,7 +681,6 @@ def claim_for_send(message_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-
 def _finalize_sms_success(message_id: int, msg: dict, provider: str, attempt: int) -> None:
     """Atomically record SMS cost and mark the message sent."""
     unit, cap, _ = budget.CATALOG[RESOURCE]
@@ -708,12 +707,15 @@ def _finalize_sms_success(message_id: int, msg: dict, provider: str, attempt: in
             ).fetchone()["total"]
         )
 
-        inserted = conn.execute(
-            "INSERT OR IGNORE INTO cost_events "
-            "(resource, units, unit_cost, cost_usd, month, reference) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (RESOURCE, 1.0, unit, cost, month, reference),
-        ).rowcount == 1
+        inserted = (
+            conn.execute(
+                "INSERT OR IGNORE INTO cost_events "
+                "(resource, units, unit_cost, cost_usd, month, reference) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (RESOURCE, 1.0, unit, cost, month, reference),
+            ).rowcount
+            == 1
+        )
 
         cur = conn.execute(
             "UPDATE sms_messages SET "
@@ -732,8 +734,7 @@ def _finalize_sms_success(message_id: int, msg: dict, provider: str, attempt: in
         try:
             tracking.notify(
                 "budget_alert",
-                f"{RESOURCE} crossed "
-                f"{int(settings.BUDGET_ALERT_AT * 100)}% of its monthly cap",
+                f"{RESOURCE} crossed {int(settings.BUDGET_ALERT_AT * 100)}% of its monthly cap",
                 resource=RESOURCE,
                 spent_usd=round(before + cost, 4),
                 cap_usd=cap,

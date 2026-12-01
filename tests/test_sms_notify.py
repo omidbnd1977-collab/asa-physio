@@ -122,7 +122,6 @@ class TestSmsIrProvider:
         with pytest.raises(httpx.ConnectError):
             sms._smsir_post("https://api.sms.ir/test")
 
-
     def test_rejects_logical_failure_status(self, monkeypatch):
         monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
         monkeypatch.setattr(settings, "SMS_SENDER", "300000000000")
@@ -709,9 +708,7 @@ class TestAdminAlertConcurrencyAndClaim:
             params=[sms.RESOURCE, reference],
         )
         assert len(rows) == 1
-        message = repo.select(
-            SYSTEM, "sms_messages", where="id = ?", params=[mid]
-        )[0]
+        message = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid])[0]
         assert message["status"] == "sent"
 
     def test_finalize_failure_marks_uncertain_without_resending(self, monkeypatch):
