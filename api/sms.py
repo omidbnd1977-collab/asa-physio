@@ -172,13 +172,14 @@ SMSIR_TEMPLATE_ADMIN_NEW = 753761  # FULLNAME PHONE DATE TIME CODE → manager
 SMSIR_TEMPLATE_BOOKED = 371089  # FULLNAME DATE TIME CODE → patient
 SMSIR_TEMPLATE_CONFIRM = 666137  # FULLNAME DATE TIME → patient (reply 1/2)
 SMSIR_TEMPLATE_STATUS = 730888  # FULLNAME → patient (status change)
+SMSIR_TEMPLATE_RESCHEDULED = 400294  # FULLNAME DATE TIME CODE → patient
 
 VERIFY_TEMPLATES: dict[str, int] = {
     "admin_appointment": SMSIR_TEMPLATE_ADMIN_NEW,
     "booked": SMSIR_TEMPLATE_BOOKED,
     "confirm_request": SMSIR_TEMPLATE_CONFIRM,
     "cancelled": SMSIR_TEMPLATE_STATUS,
-    "rescheduled": SMSIR_TEMPLATE_STATUS,
+    "rescheduled": SMSIR_TEMPLATE_RESCHEDULED,
 }
 
 # Operational patient SMS kinds (confirm / remind / cancel / reschedule).
@@ -307,7 +308,17 @@ def build_verify_parameters(kind: str, *, patient: dict, appt: dict | None) -> l
             verify_param("DATE", date_s),
             verify_param("TIME", time_s),
         ]
-    if kind in {"cancelled", "rescheduled"}:
+    if kind == "rescheduled":
+        if not appt:
+            raise RuntimeError("rescheduled verify requires appointment row")
+        date_s, time_s = appointment_date_time(appt)
+        return [
+            verify_param("FULLNAME", name),
+            verify_param("DATE", date_s),
+            verify_param("TIME", time_s),
+            verify_param("CODE", str(appt.get("public_id") or "")),
+        ]
+    if kind == "cancelled":
         return [verify_param("FULLNAME", name)]
     raise RuntimeError(f"no SMS.ir verify mapping for kind {kind!r}")
 

@@ -1017,8 +1017,12 @@ class TestSmsIrVerifyTemplates:
                 "appointment_id": appt["id"],
             }
         )
-        assert tid == 730888
-        assert params == [{"name": "FULLNAME", "value": "بیمار ساختگی"}]
+        assert tid == sms.SMSIR_TEMPLATE_RESCHEDULED == 400294
+        by_name = {p["name"]: p["value"] for p in params}
+        assert by_name["FULLNAME"] == "بیمار ساختگی"
+        assert by_name["DATE"] and by_name["TIME"]
+        assert by_name["CODE"] == appt["public_id"]
+        assert set(by_name) == {"FULLNAME", "DATE", "TIME", "CODE"}
 
         _, ok = sms.send_now(
             "09121110002",
