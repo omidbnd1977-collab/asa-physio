@@ -17,10 +17,10 @@ make serve                        # اجرا روی PORT
 
 | کار | دستور |
 |---|---|
-| انتشار Production (RC-1) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` بیرون از tree اپ → `checkout --detach 39bfa4d3…` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle — جزئیات در `docs/ROLLBACK.md` |
+| انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` بیرون از tree اپ → `checkout --detach 832d95b8…` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle — allowlist تا `0022`، هدف `schema_migrations=22` — جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
-| بازگشت به نسخه‌ی قبل | `make rollback` |
+| بازگشت به نسخه‌ی قبل | `make rollback` — پس از migrateهای RC-2 فقط به release هم‌نسل اسکیما (۲۲)؛ بازگشت به کد RC-1 بدون اثبات سازگاری امن نیست |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
 | Promote روی Production | **اول توقف دستی سرویس** → بررسی restore آزمایشی → `--promote` → بررسی → **راه‌اندازی دستی سرویس**. Promote روی DB در حال استفاده ممنوع است؛ اسکریپت‌ها stop/start نمی‌کنند. |
@@ -36,7 +36,7 @@ make serve                        # اجرا روی PORT
 2. `curl /api/readyz` — وضعیت پایگاه‌داده و قطع‌کننده را می‌گوید.
 3. `data/alerts.log` — هر خطای مدیریت‌نشده با همان کد پیگیری اینجاست.
 4. اگر قطع‌کننده باز مانده: پنل → وضعیت سامانه → «بستن قطع‌کننده».
-5. اگر انتشار اخیر مقصر است: `make rollback`.
+5. اگر انتشار اخیر مقصر است: `make rollback` به یک `releases/<id>` سازگار با اسکیمای فعلی. برای RC-2، به APP_SHA قدیمی RC-1 برنگردید مگر با اثبات سازگاری یا restore DB تأییدشده.
 
 ## وقتی درخواست نوبتی به کلینیک نرسید
 

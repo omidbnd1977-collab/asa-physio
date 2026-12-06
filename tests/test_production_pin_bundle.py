@@ -1,4 +1,4 @@
-"""Local checks for separating APP_SHA tree from SCRIPT_SHA deploy tooling."""
+"""Local checks for separating APP_SHA tree from SCRIPT_SHA deploy tooling (RC-2)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,30 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+# Application pin: migrations through 0022, excludes appointment-documents 0023.
+APP_SHA = "832d95b8b37c3f46787596b307aaa844ae9052b3"
+RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
 EXTRACT_PATH = "ops/extract_production_pin_bundle.sh"
 GUARDS_PATH = "ops/production_pin_guards.py"
+
+PINNED_CHECKSUMS = {
+    "migrations/0018_patient_sms_consent.sql": (
+        "2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
+    ),
+    "migrations/0019_sms_inbound_provider_msg_id.sql": (
+        "61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
+    ),
+    "migrations/0020_sms_live_eligible.sql": (
+        "1525aeaa8d09d7a15737e617a078c367fc5260b2ddaca5c0c854e8ff8d0c2e50"
+    ),
+    "migrations/0021_sms_admin_live_unique.sql": (
+        "91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
+    ),
+    "migrations/0022_sms_uncertain_idempotent_cost.sql": (
+        "1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
+    ),
+}
 
 
 def _git(*args: str) -> str:
@@ -61,22 +81,34 @@ def script_sha() -> str:
     return head
 
 
-def test_app_pin_commit_exists_and_has_migrations():
+def test_app_pin_commit_exists_and_has_rc2_migrations_only():
     assert _git("cat-file", "-t", APP_SHA) == "commit"
-    for rel in (
-        "migrations/0018_patient_sms_consent.sql",
-        "migrations/0019_sms_inbound_provider_msg_id.sql",
-    ):
+    for rel in PINNED_CHECKSUMS:
         body = _git_bytes("show", f"{APP_SHA}:{rel}")
         assert body.startswith(b"--")
-        # Must NOT contain deploy pin script (keeps concerns separated in history).
-    # App pin predates tooling commit; deploy script may be absent there.
-    missing = subprocess.run(
-        ["git", "cat-file", "-e", f"{APP_SHA}:{SCRIPT_PATH}"],
+    # RC-2 must not ship appointment-documents migration in the app pin.
+    missing_0023 = subprocess.run(
+        ["git", "cat-file", "-e", f"{APP_SHA}:migrations/0023_appointment_documents.sql"],
         cwd=ROOT,
         capture_output=True,
     )
-    assert missing.returncode != 0
+    assert missing_0023.returncode != 0
+    # Historical RC-1 pin remains an ancestor (rollback docs reference it).
+    assert _git_ok("merge-base", "--is-ancestor", RC1_APP_SHA, APP_SHA)
+
+
+def test_script_sha_tooling_differs_from_app_tree_pin_constants(script_sha: str):
+    """External SCRIPT_SHA carries RC-2 allowlist; APP_SHA tree may still hold older pin bytes."""
+    app_script = _git_bytes("show", f"{APP_SHA}:{SCRIPT_PATH}").decode()
+    script_tooling = _git_bytes("show", f"{script_sha}:{SCRIPT_PATH}").decode()
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in script_tooling
+    assert "EXPECTED_MIG_COUNT=22" in script_tooling
+    assert f'REQUIRED_SHA="{APP_SHA}"' in script_tooling
+    assert "assert m==22" in script_tooling
+    # APP pin commit predates this RC-2 tooling update (still RC-1 allowlist in-tree).
+    if script_sha != APP_SHA:
+        assert 'ALLOWED_MIG_VERSIONS="0018,0019"' in app_script
+        assert "EXPECTED_MIG_COUNT=19" in app_script
 
 
 def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
@@ -128,14 +160,19 @@ def test_ancestry_check_fails_closed_when_app_sha_not_ancestor(tmp_path: Path):
 
 
 def test_pinned_migration_checksums_at_app_sha():
-    expected = {
-        "migrations/0018_patient_sms_consent.sql": (
-            "2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
-        ),
-        "migrations/0019_sms_inbound_provider_msg_id.sql": (
-            "61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
-        ),
-    }
-    for rel, digest in expected.items():
+    for rel, digest in PINNED_CHECKSUMS.items():
         body = _git_bytes("show", f"{APP_SHA}:{rel}")
         assert hashlib.sha256(body).hexdigest() == digest
+
+
+def test_deploy_script_checksum_constants_match_app_sha_files(script_sha: str):
+    text = _git_bytes("show", f"{script_sha}:{SCRIPT_PATH}").decode()
+    mapping = {
+        "CHECKSUM_0018": PINNED_CHECKSUMS["migrations/0018_patient_sms_consent.sql"],
+        "CHECKSUM_0019": PINNED_CHECKSUMS["migrations/0019_sms_inbound_provider_msg_id.sql"],
+        "CHECKSUM_0020": PINNED_CHECKSUMS["migrations/0020_sms_live_eligible.sql"],
+        "CHECKSUM_0021": PINNED_CHECKSUMS["migrations/0021_sms_admin_live_unique.sql"],
+        "CHECKSUM_0022": PINNED_CHECKSUMS["migrations/0022_sms_uncertain_idempotent_cost.sql"],
+    }
+    for key, digest in mapping.items():
+        assert f'{key}="{digest}"' in text

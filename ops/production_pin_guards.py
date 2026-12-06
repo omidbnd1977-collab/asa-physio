@@ -1,7 +1,8 @@
-"""Guards for the RC-1 pinned Production deploy (SCRIPT_SHA tooling only).
+"""Guards for the RC-2 pinned Production deploy (SCRIPT_SHA tooling only).
 
 These helpers are extracted into the external pin bundle and must not depend on
-application-tree files at APP_SHA.
+application-tree files at APP_SHA. Keep SMS/Reminder fail-closed proofs identical
+to RC-1; only the deploy allowlist/APP_SHA live in deploy_production_pin.sh.
 """
 
 from __future__ import annotations
@@ -307,7 +308,7 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RC-1 production pin deploy guards")
+    parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_sms = sub.add_parser("assert-sms", help="Prove SMS/notify/reminder safety from unit files")

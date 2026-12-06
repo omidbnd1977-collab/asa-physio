@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Extract Production pin deploy tooling from SCRIPT_SHA without changing HEAD.
 #
-# Separation of concerns:
-# - Application tree will run at APP_SHA (39bfa4d3…)
-# - Deploy script bytes come only from SCRIPT_SHA (deploy-fix commit, e.g. f702119… or later)
+# Separation of concerns (RC-2):
+# - Application tree will run at APP_SHA (832d95b8… — migrations through 0022, no 0023)
+# - Deploy script bytes come only from SCRIPT_SHA (RC-2 tooling commit; descendant of APP_SHA)
 #
 # Does NOT: checkout, reset, migrate, restart, or touch the database.
 #
@@ -18,7 +18,7 @@
 #     APP_REPO=... PIN_BUNDLE_DIR=... SCRIPT_SHA=... bash
 set -euo pipefail
 
-APP_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+APP_SHA="832d95b8b37c3f46787596b307aaa844ae9052b3"
 SCRIPT_PATH="ops/deploy_production_pin.sh"
 EXTRACT_PATH="ops/extract_production_pin_bundle.sh"
 GUARDS_PATH="ops/production_pin_guards.py"

@@ -19,7 +19,7 @@ stop:            ## stop the local server
 	ops/serve.sh stop staging
 deploy:          ## one-command deploy (ENV=staging|production)
 	ops/deploy.sh $(or $(ENV),staging)
-deploy-production-pin: ## pinned Production deploy (external bundle + APP_REPO at 39bfa4d3; see docs/ROLLBACK.md)
+deploy-production-pin: ## pinned Production deploy RC-2 (external bundle + APP_REPO at 832d95b8; see docs/ROLLBACK.md)
 	@echo "Use ops/extract_production_pin_bundle.sh then run the extracted deploy script with APP_REPO/SCRIPT_SOURCE_SHA"; exit 1
 rollback:        ## roll back to the previous release
 	ops/rollback.sh

@@ -120,8 +120,8 @@ def test_settings_import_accepts_webhook_overrides_with_telegram_in_parent_value
 def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
 
-    Seed stops at 0017 so 0018..0021 are pending. The good path allowlists all four;
-    Production pin still documents ALLOWED_MIG_VERSIONS=0018,0019 separately.
+    Seed stops at 0017 so 0018..0022 are pending. The good path allowlists RC-2
+    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0022.
     """
     db_path = tmp_path / "mig.db"
     # Seed through 0017 so 0018+ are pending for the --only allowlist exercise.
@@ -220,6 +220,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "0020" in out
     assert "0021" in out
     assert "0022" in out
+    assert "0023" not in out
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()
@@ -231,7 +232,13 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "ops.backup_core verify" in text
     assert "assert-sms" in text
     assert "assert-backup-counts" in text
-    assert 'ALLOWED_MIG_VERSIONS="0018,0019"' in text
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in text
+    assert "EXPECTED_MIG_COUNT=22" in text
+    assert "assert m==22" in text
+    assert "0023_appointment_documents.sql" in text  # explicit refuse guard
+    assert "patients count changed" in text
+    assert "appointments count changed" in text
+    assert "sessions count changed" in text
     # Safe migrate block immediately around api.db
     assert "env \\" in text
     assert "NOTIFY_PROVIDER=webhook \\" in text

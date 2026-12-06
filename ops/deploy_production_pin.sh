@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pinned Production deploy for ASA Physio RC-1 SMS attendance merge.
+# Pinned Production deploy for ASA Physio RC-2 (SMS schema catch-up through 0022).
 #
 # Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
 # against an application tree whose HEAD is exactly APP_SHA / REQUIRED_SHA.
@@ -17,20 +17,28 @@
 # - running script (+ guards module) bytes match git blobs at SCRIPT_SOURCE_SHA
 # - APP_REPO HEAD equals REQUIRED_SHA exactly and working tree is clean
 # - verified backup bundle (asa-<stamp>/ + ops.backup_core verify) before migrate
-# - migrations ONLY 0018 + 0019 (checksum-pinned); any other pending aborts
+# - migrations ONLY 0018..0022 (checksum-pinned); any other pending (e.g. 0023) aborts
 # - SMS/notify/reminder proven safe from unit file + EnvironmentFile (fail-closed)
-# - on failure: suggest code rollback; does NOT restore the DB
+# - on failure: suggest code rollback to a same-schema release; does NOT restore the DB
+# - rolling code back to RC-1 (39bfa4d3…) after these migrations is NOT assumed safe
 set -euo pipefail
 
-REQUIRED_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+# Application pin: main tip that includes migrations 0020..0022 and excludes 0023.
+REQUIRED_SHA="832d95b8b37c3f46787596b307aaa844ae9052b3"
 ENVNAME="production"
-ALLOWED_MIG_VERSIONS="0018,0019"
-EXPECTED_MIG_COUNT=19
+ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"
+EXPECTED_MIG_COUNT=22
 MIG_0018="migrations/0018_patient_sms_consent.sql"
 MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
+MIG_0020="migrations/0020_sms_live_eligible.sql"
+MIG_0021="migrations/0021_sms_admin_live_unique.sql"
+MIG_0022="migrations/0022_sms_uncertain_idempotent_cost.sql"
 # SHA-256 of migration bodies at REQUIRED_SHA (git show <sha>:path | sha256sum)
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
+CHECKSUM_0020="1525aeaa8d09d7a15737e617a078c367fc5260b2ddaca5c0c854e8ff8d0c2e50"
+CHECKSUM_0021="91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
+CHECKSUM_0022="1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 GUARDS_RELPATH="ops/production_pin_guards.py"
 UNIT_NAME="asa-physio"
@@ -135,9 +143,16 @@ python3 "$GUARDS_PY" assert-sms "${SMS_ARGS[@]}" \
   || die "SMS/Reminder safety not proven — refusing deploy (will not enable live SMS/Reminder)"
 
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
-[[ -f "$MIG_0018" && -f "$MIG_0019" ]] || die "pinned migration files missing from app tree"
+[[ -f "$MIG_0018" && -f "$MIG_0019" && -f "$MIG_0020" && -f "$MIG_0021" && -f "$MIG_0022" ]] \
+  || die "pinned migration files missing from app tree"
+# Fail closed if appointment-documents migration appears in this app pin.
+[[ ! -f migrations/0023_appointment_documents.sql ]] \
+  || die "RC-2 pin refuses APP tree that contains migration 0023"
 [[ "$(sha_file "$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
+[[ "$(sha_file "$MIG_0020")" == "$CHECKSUM_0020" ]] || die "checksum mismatch: $MIG_0020"
+[[ "$(sha_file "$MIG_0021")" == "$CHECKSUM_0021" ]] || die "checksum mismatch: $MIG_0021"
+[[ "$(sha_file "$MIG_0022")" == "$CHECKSUM_0022" ]] || die "checksum mismatch: $MIG_0022"
 
 DB_PATH="${DB_PATH:-data/asa.db}"
 BACKUP_DIR="${BACKUP_DIR:-data/backups}"
@@ -161,8 +176,10 @@ PRE_APPTS="$(count_sql "$DB_PATH" appointments)"
 PRE_SESSIONS="$(count_sql "$DB_PATH" sessions)"
 PRE_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} sessions=${PRE_SESSIONS} schema_migrations=${PRE_MIG}"
-[[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" ]] || die \
-  "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..19)"
+# After RC-1 success Production is typically at 19; allow 17..22 for incomplete/re-run cases.
+[[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" \
+   || "$PRE_MIG" == "20" || "$PRE_MIG" == "21" || "$PRE_MIG" == "22" ]] || die \
+  "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..22)"
 
 log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
 # BACKUP_KEEP=0 → ops.backup_core skips retention prune (keep < 1).
@@ -235,13 +252,13 @@ sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
 
 sleep 2
 PORT="${PORT:-8080}"
-READY="$(curl -fsS "http://127.0.0.1:${PORT}/api/readyz")" || die "readyz failed — run: ENVNAME=production ops/rollback.sh (DB restore needs separate approval)"
-echo "$READY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; m=d.get("db",{}).get("migrations"); assert m==19, m'
+READY="$(curl -fsS "http://127.0.0.1:${PORT}/api/readyz")" || die "readyz failed — run: ENVNAME=production ops/rollback.sh <rc2-release-id> (DB restore needs separate approval; do not assume RC-1 code rollback is safe)"
+echo "$READY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; m=d.get("db",{}).get("migrations"); assert m==22, m'
 curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null || die "healthz failed"
 curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT}/booking" | grep -qx 200 \
   || die "booking page not 200"
 
-echo "✔ pinned production deploy ok"
+echo "✔ pinned production deploy ok (RC-2)"
 echo "   recorded_head=${HEAD_SHA}"
 echo "   recorded_service_state=${SERVICE_STATE}"
 echo "   app_sha=${REQUIRED_SHA}"
@@ -250,3 +267,4 @@ echo "   schema_migrations=${POST_MIG}"
 echo "   backup=${BACKUP}"
 echo "   release=${REL}"
 echo "   note: SMS_PROVIDER/NOTIFY remain webhook; REMINDER_BACKGROUND=0 (proven from unit+EnvironmentFile)"
+echo "   note: code rollback after migrate must target a release built for schema 22 — not RC-1 APP_SHA"
