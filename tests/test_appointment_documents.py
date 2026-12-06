@@ -53,6 +53,75 @@ class TestVisitDocumentsBooking:
         assert appts[0]["note"] == "درد کمر"
         docs = repo.select(SYSTEM, "appointment_documents")
         assert docs == []
+        # One request → exactly one appointment for this patient.
+        assert (
+            repo.count(
+                SYSTEM,
+                "appointments",
+                where="patient_id = ? AND status != 'cancelled'",
+                params=[appts[0]["patient_id"]],
+            )
+            == 1
+        )
+
+    def test_multipart_without_files_creates_exactly_one_appointment(self, client, patient):
+        """Empty multipart (no docs) must still book once — mirrors UI 'no documents' path."""
+        r = client.post(
+            "/api/portal/appointments",
+            data={
+                "slot_date": tomorrow(),
+                "slot_time": "16:00",
+                "note": "بدون مدرک",
+            },
+        )
+        assert r.status_code == 201, r.text
+        from api import repo
+        from api.policies import SYSTEM
+
+        appts = repo.select(SYSTEM, "appointments", where="status != 'cancelled'")
+        assert len(appts) == 1
+        assert appts[0]["note"] == "بدون مدرک"
+        assert repo.select(SYSTEM, "appointment_documents") == []
+
+    def test_booking_with_docs_creates_exactly_one_appointment(self, client, patient):
+        r = client.post(
+            "/api/portal/appointments",
+            data={
+                "slot_date": tomorrow(),
+                "slot_time": "17:30",
+                "note": "با مدرک",
+                "mri_link": "https://example.com/mri/one",
+            },
+            files={"docs": ("rx.png", io.BytesIO(PNG), "image/png")},
+        )
+        assert r.status_code == 201, r.text
+        from api import repo
+        from api.policies import SYSTEM
+
+        appts = repo.select(SYSTEM, "appointments", where="status != 'cancelled'")
+        assert len(appts) == 1
+        docs = repo.select(SYSTEM, "appointment_documents")
+        assert len(docs) == 2  # one file + one mri_link
+        assert {d["appointment_id"] for d in docs} == {appts[0]["id"]}
+
+    def test_reserve_js_issues_single_appointments_post(self, client, patient):
+        """UI must not fire both JSON and multipart booking calls."""
+        html = client.get("/booking/reserve").text
+        # Extract the reserve page script: only one POST to /api/portal/appointments (book).
+        book_posts = [
+            line
+            for line in html.splitlines()
+            if "/api/portal/appointments'" in line or '/api/portal/appointments"' in line
+        ]
+        # cancel uses the same path prefix with /{code}/cancel — exclude those.
+        create_posts = [
+            line
+            for line in book_posts
+            if "/cancel" not in line and "method:'POST'" in line.replace('"', "'")
+        ]
+        assert len(create_posts) == 1, create_posts
+        assert "BOOKING_SUBMITTED" in html
+        assert "hasDocs" in html
 
     def test_multipart_booking_attaches_files_and_mri_link(self, client, patient):
         med_before, mri_before, link_before = _baseline_patient_files()
