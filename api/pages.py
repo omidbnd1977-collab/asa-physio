@@ -997,6 +997,7 @@ function pickSlot(time,btn){
   });
 })();
 
+let BOOKING_SUBMITTED=false;
 document.addEventListener('click',async e=>{
   const cancel=e.target.closest&&e.target.closest('.cancel-appt');
   if(cancel){
@@ -1010,6 +1011,7 @@ document.addEventListener('click',async e=>{
   }
   const btn=e.target.closest&&e.target.closest('#bookBtn');
   if(!btn) return;
+  if(BOOKING_SUBMITTED || btn.disabled) return;
   if(!SEL_DATE||!SEL_TIME){flash('ابتدا تاریخ و ساعت را انتخاب کنید.',true);return;}
   const mri=($('#visit_mri_url')&&$('#visit_mri_url').value.trim())||'';
   if(mri && !/^https?:\/\/\S+\.\S+/.test(mri)){
@@ -1017,24 +1019,40 @@ document.addEventListener('click',async e=>{
   }
   const files=$('#visit_docs')? [...$('#visit_docs').files] : [];
   if(files.length>3){flash('حداکثر ۳ فایل برای هر مراجعه مجاز است.',true);return;}
+  const note=($('#note')&&$('#note').value.trim())||'';
+  // Exactly one HTTP call: multipart only when this visit has documents; otherwise JSON.
+  const hasDocs=files.length>0 || !!mri;
+  const body=hasDocs
+    ? (()=>{
+        const fd=new FormData();
+        fd.append('slot_date',SEL_DATE);
+        fd.append('slot_time',SEL_TIME);
+        fd.append('note',note);
+        if(mri) fd.append('mri_link',mri);
+        files.forEach(f=>fd.append('docs',f));
+        return fd;
+      })()
+    : {slot_date:SEL_DATE, slot_time:SEL_TIME, note:note};
   await withBtn(btn,'در حال ثبت نوبت…',async()=>{
-    const fd=new FormData();
-    fd.append('slot_date',SEL_DATE);
-    fd.append('slot_time',SEL_TIME);
-    fd.append('note',($('#note')&&$('#note').value.trim())||'');
-    if(mri) fd.append('mri_link',mri);
-    files.forEach(f=>fd.append('docs',f));
-    const r=await api('/api/portal/appointments',{method:'POST',body:fd});
+    const r=await api('/api/portal/appointments',{method:'POST',body});
     if(!r.ok){
       flash((r.error.message||'ثبت نشد.')+(r.error.trace_id?' (کد: '+r.error.trace_id+')':''),true);
       if(r.error.code==='slot_full') pickDay(SEL_DATE);   // refresh the grid
       return;
     }
+    // Lock the button until redirect so a second click cannot create another appointment.
+    BOOKING_SUBMITTED=true;
+    btn.disabled=true;
     sessionStorage.removeItem('asa_booking_note');
     sessionStorage.removeItem(RESERVE_DRAFT);
     flash(r.data.sms_sent?'نوبت ثبت شد ✓ پیامک تأیید ارسال شد':'نوبت ثبت شد ✓');
     setTimeout(()=>location.href=r.data.redirect,1100);
   });
+  if(BOOKING_SUBMITTED){
+    btn.disabled=true;
+    btn.classList.add('is-loading');
+    btn.setAttribute('aria-busy','true');
+  }
 });
 """
 

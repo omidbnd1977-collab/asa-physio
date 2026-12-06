@@ -433,7 +433,7 @@ async def book(request: Request) -> dict[str, Any]:
 
     ctype = (request.headers.get("content-type") or "").lower()
     buffered: list[dict[str, Any]] = []
-    if "multipart/form-data" in ctype:
+    if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
         form = await request.form()
         payload = {
             "slot_date": str(form.get("slot_date") or ""),
@@ -442,19 +442,20 @@ async def book(request: Request) -> dict[str, Any]:
             "mri_link": str(form.get("mri_link") or ""),
         }
         uploads: list[UploadFile] = []
-        for key in ("docs", "visit_docs", "med_photo"):
-            for item in form.getlist(key):
-                if hasattr(item, "filename") and getattr(item, "filename", None):
-                    uploads.append(item)  # type: ignore[arg-type]
-        # Deduplicate identical UploadFile objects if the same key is listed twice.
-        seen_ids: set[int] = set()
-        unique_uploads: list[UploadFile] = []
-        for u in uploads:
-            if id(u) in seen_ids:
-                continue
-            seen_ids.add(id(u))
-            unique_uploads.append(u)
-        buffered = visit_docs.validate_and_buffer_uploads(unique_uploads)
+        if "multipart/form-data" in ctype:
+            for key in ("docs", "visit_docs", "med_photo"):
+                for item in form.getlist(key):
+                    if hasattr(item, "filename") and getattr(item, "filename", None):
+                        uploads.append(item)  # type: ignore[arg-type]
+            # Deduplicate identical UploadFile objects if the same key is listed twice.
+            seen_ids: set[int] = set()
+            unique_uploads: list[UploadFile] = []
+            for u in uploads:
+                if id(u) in seen_ids:
+                    continue
+                seen_ids.add(id(u))
+                unique_uploads.append(u)
+            buffered = visit_docs.validate_and_buffer_uploads(unique_uploads)
         data = schemas.AppointmentIn.model_validate(payload)
     else:
         try:
