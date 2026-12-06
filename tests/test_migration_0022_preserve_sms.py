@@ -60,9 +60,7 @@ def test_0022_preserves_all_sms_rows_and_fields(tmp_path: Path):
     conn.row_factory = sqlite3.Row
     try:
         _apply_through(conn, "0021")
-        versions = {
-            r["version"] for r in conn.execute("SELECT version FROM schema_migrations")
-        }
+        versions = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
         assert {"0020", "0021"} <= versions
         assert "0022" not in versions
 
@@ -171,23 +169,16 @@ def test_0022_preserves_all_sms_rows_and_fields(tmp_path: Path):
         assert after == before
 
         # Business tables untouched by 0022 rebuild.
+        assert conn.execute("SELECT COUNT(*) AS c FROM patients").fetchone()["c"] == patients_before
         assert (
-            conn.execute("SELECT COUNT(*) AS c FROM patients").fetchone()["c"] == patients_before
-        )
-        assert (
-            conn.execute("SELECT COUNT(*) AS c FROM appointments").fetchone()["c"]
-            == appts_before
+            conn.execute("SELECT COUNT(*) AS c FROM appointments").fetchone()["c"] == appts_before
         )
 
-        cols_cost = {
-            r["name"] for r in conn.execute("PRAGMA table_info(cost_events)").fetchall()
-        }
+        cols_cost = {r["name"] for r in conn.execute("PRAGMA table_info(cost_events)").fetchall()}
         assert "reference" in cols_cost
         idx = {
             r["name"]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='index'"
-            ).fetchall()
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
         }
         assert "idx_cost_resource_reference" in idx
         assert "idx_sms_admin_appointment_live_unique" in idx
