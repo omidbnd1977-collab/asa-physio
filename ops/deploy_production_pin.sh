@@ -173,9 +173,9 @@ PY
 log "pre-counts from live DB"
 PRE_PATIENTS="$(count_sql "$DB_PATH" patients)"
 PRE_APPTS="$(count_sql "$DB_PATH" appointments)"
-PRE_SESSIONS="$(count_sql "$DB_PATH" sessions)"
+PRE_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 PRE_MIG="$(count_sql "$DB_PATH" schema_migrations)"
-echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} sessions=${PRE_SESSIONS} schema_migrations=${PRE_MIG}"
+echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} treatment_sessions=${PRE_TREATMENT_SESSIONS} schema_migrations=${PRE_MIG}"
 # After RC-1 success Production is typically at 19; allow 17..22 for incomplete/re-run cases.
 [[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" \
    || "$PRE_MIG" == "20" || "$PRE_MIG" == "21" || "$PRE_MIG" == "22" ]] || die \
@@ -194,7 +194,7 @@ python3 -m ops.backup_core verify "$BACKUP" \
 python3 "$GUARDS_PY" assert-backup-counts "$BACKUP" \
   --patients "$PRE_PATIENTS" \
   --appointments "$PRE_APPTS" \
-  --sessions "$PRE_SESSIONS" \
+  --treatment-sessions "$PRE_TREATMENT_SESSIONS" \
   --schema-migrations "$PRE_MIG" \
   || die "backup row counts do not match live DB — refusing migrate"
 echo "   backup_bundle=${BACKUP}"
@@ -228,10 +228,10 @@ POST_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 
 POST_PATIENTS="$(count_sql "$DB_PATH" patients)"
 POST_APPTS="$(count_sql "$DB_PATH" appointments)"
-POST_SESSIONS="$(count_sql "$DB_PATH" sessions)"
+POST_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 [[ "$POST_PATIENTS" == "$PRE_PATIENTS" ]] || die "patients count changed"
 [[ "$POST_APPTS" == "$PRE_APPTS" ]] || die "appointments count changed"
-[[ "$POST_SESSIONS" == "$PRE_SESSIONS" ]] || die "sessions count changed"
+[[ "$POST_TREATMENT_SESSIONS" == "$PRE_TREATMENT_SESSIONS" ]] || die "treatment_sessions count changed"
 
 REL="$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short HEAD)"
 RELDIR="releases/$REL"

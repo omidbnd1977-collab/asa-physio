@@ -238,7 +238,9 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "0023_appointment_documents.sql" in text  # explicit refuse guard
     assert "patients count changed" in text
     assert "appointments count changed" in text
-    assert "sessions count changed" in text
+    assert "treatment_sessions count changed" in text
+    assert 'count_sql "$DB_PATH" treatment_sessions' in text
+    assert "--treatment-sessions" in text
     # Safe migrate block immediately around api.db
     assert "env \\" in text
     assert "NOTIFY_PROVIDER=webhook \\" in text

@@ -231,10 +231,14 @@ def assert_backup_db_counts(
     *,
     patients: int,
     appointments: int,
-    sessions: int,
+    treatment_sessions: int,
     schema_migrations: int,
 ) -> None:
-    """Gunzip bundle DB and require live pre-counts to match (no restore/write)."""
+    """Gunzip bundle DB and require live pre-counts to match (no restore/write).
+
+    Counts clinical ``treatment_sessions`` (``0005_clinical_records.sql``),
+    not the auth ``sessions`` table from ``0001_init.sql``.
+    """
     import gzip
     import sqlite3
     import tempfile
@@ -254,7 +258,9 @@ def assert_backup_db_counts(
             got = {
                 "patients": conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0],
                 "appointments": conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0],
-                "sessions": conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+                "treatment_sessions": conn.execute(
+                    "SELECT COUNT(*) FROM treatment_sessions"
+                ).fetchone()[0],
                 "schema_migrations": conn.execute(
                     "SELECT COUNT(*) FROM schema_migrations"
                 ).fetchone()[0],
@@ -264,7 +270,7 @@ def assert_backup_db_counts(
     expected = {
         "patients": patients,
         "appointments": appointments,
-        "sessions": sessions,
+        "treatment_sessions": treatment_sessions,
         "schema_migrations": schema_migrations,
     }
     if got != expected:
@@ -300,7 +306,7 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
         Path(args.bundle),
         patients=args.patients,
         appointments=args.appointments,
-        sessions=args.sessions,
+        treatment_sessions=args.treatment_sessions,
         schema_migrations=args.schema_migrations,
     )
     print("backup_counts_match")
@@ -339,7 +345,13 @@ def main(argv: list[str] | None = None) -> int:
     p_cnt.add_argument("bundle", help="Path to asa-<stamp> bundle directory")
     p_cnt.add_argument("--patients", type=int, required=True)
     p_cnt.add_argument("--appointments", type=int, required=True)
-    p_cnt.add_argument("--sessions", type=int, required=True)
+    p_cnt.add_argument(
+        "--treatment-sessions",
+        type=int,
+        required=True,
+        dest="treatment_sessions",
+        help="Expected COUNT(*) FROM treatment_sessions",
+    )
     p_cnt.add_argument("--schema-migrations", type=int, required=True)
     p_cnt.set_defaults(func=_cmd_assert_backup_counts)
 
