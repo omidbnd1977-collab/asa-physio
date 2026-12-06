@@ -217,13 +217,17 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable):  # type: ignore[no-untyped-def]
         cl = request.headers.get("content-length")
         if cl and cl.isdigit():
+            upload_paths = {"/api/portal/register", "/api/portal/appointments"}
+            is_admin_file = (
+                request.url.path.startswith("/api/admin/patients/")
+                and request.url.path.endswith(("/mri", "/photo"))
+            ) or (
+                request.url.path.startswith("/api/admin/documents/")
+                and request.url.path.endswith("/file")
+            )
             limit = (
                 settings.MAX_UPLOAD_REQUEST_BYTES
-                if request.method == "POST"
-                and request.url.path in {"/api/portal/register"}
-                or request.method == "POST"
-                and request.url.path.startswith("/api/admin/patients/")
-                and request.url.path.endswith("/mri")
+                if request.method == "POST" and (request.url.path in upload_paths or is_admin_file)
                 else settings.MAX_BODY_BYTES
             )
             if int(cl) > limit:

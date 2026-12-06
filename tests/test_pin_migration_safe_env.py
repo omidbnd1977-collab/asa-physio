@@ -150,7 +150,8 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
 
     Seed stops at 0017 so 0018..0022 are pending. The good path allowlists RC-2
-    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0022.
+    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0022
+    (0023 may exist in tree for Staging but must not be applied by the pin).
     """
     db_path = tmp_path / "mig.db"
     # Seed through 0017 so 0018+ are pending for the --only allowlist exercise.
