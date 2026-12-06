@@ -2575,6 +2575,38 @@ def closure_future_day() -> str:
     return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
 
 
+def test_weekly_friday_is_closed_by_default_and_owner_can_reopen(owner_client, patient):
+    from api.jalali import now_tehran
+
+    today = now_tehran().date()
+    days_ahead = (4 - today.weekday()) % 7
+    if days_ahead == 0:
+        days_ahead = 7
+    date = (today + dt.timedelta(days=days_ahead)).isoformat()
+
+    grid = owner_client.get(f"/api/portal/slots?date={date}")
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["closed"] is True
+    assert grid.json()["closed_reason"] == "تعطیلی هفتگی"
+    assert all(slot["disabled"] for slot in grid.json()["slots"])
+
+    days = owner_client.get("/api/portal/days")
+    weekly_day = next(d for d in days.json()["days"] if d["date"] == date)
+    assert weekly_day["closed"] is True
+    assert weekly_day["closed_reason"] == "تعطیلی هفتگی"
+
+    admin_days = owner_client.get("/api/admin/closed-days")
+    assert admin_days.status_code == 200, admin_days.text
+    assert any(item["slot_date"] == date for item in admin_days.json()["closed_days"])
+
+    reopened = owner_client.delete(f"/api/admin/closed-days/{date}")
+    assert reopened.status_code == 200, reopened.text
+
+    grid = owner_client.get(f"/api/portal/slots?date={date}")
+    assert grid.status_code == 200
+    assert grid.json()["closed"] is False
+
+
 def test_closed_day_disables_patient_slots_and_can_be_reopened(owner_client, patient):
     date = closure_future_day()
     closed = owner_client.post(

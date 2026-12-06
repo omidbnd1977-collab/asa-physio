@@ -80,6 +80,15 @@ def closed_days_map() -> dict[str, str]:
             except (TypeError, ValueError):
                 reason = ""
             closed[day] = reason if isinstance(reason, str) else ""
+
+    # Fridays are weekly closures unless an explicit reopen event exists.
+    today = now_tehran().date()
+    for i in range(BOOKING_HORIZON_DAYS):
+        day = today + dt.timedelta(days=i)
+        iso = day.isoformat()
+        if day.weekday() == 4 and iso not in seen:
+            closed[iso] = "تعطیلی هفتگی"
+
     return closed
 
 

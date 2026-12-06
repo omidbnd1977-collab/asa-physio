@@ -18,7 +18,7 @@
 #     APP_REPO=... PIN_BUNDLE_DIR=... SCRIPT_SHA=... bash
 set -euo pipefail
 
-APP_SHA="832d95b8b37c3f46787596b307aaa844ae9052b3"
+APP_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 SCRIPT_PATH="ops/deploy_production_pin.sh"
 EXTRACT_PATH="ops/extract_production_pin_bundle.sh"
 GUARDS_PATH="ops/production_pin_guards.py"

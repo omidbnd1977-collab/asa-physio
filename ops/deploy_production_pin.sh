@@ -24,7 +24,7 @@
 set -euo pipefail
 
 # Application pin: main tip that includes migrations 0020..0022 and excludes 0023.
-REQUIRED_SHA="832d95b8b37c3f46787596b307aaa844ae9052b3"
+REQUIRED_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 ENVNAME="production"
 ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"
 EXPECTED_MIG_COUNT=22
