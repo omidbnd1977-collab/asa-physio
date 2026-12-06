@@ -647,6 +647,21 @@ RESERVE_BODY = """
   <div id="visitDocsWrap" class="hidden" style="margin-top:18px">
     <h2 class="ptitle" style="font-size:1.02rem;margin-bottom:8px">مدارک پزشکی مربوط به این مراجعه</h2>
     <p class="hint" style="margin:0 0 12px">اختیاری — حداکثر ۳ فایل، هر فایل تا ۲ مگابایت (JPG، PNG، WEBP یا PDF).</p>
+    <div id="visitDocsNotice" dir="rtl" style="margin:0 0 14px;padding:12px 14px;border-radius:14px;
+         border:1px solid rgba(155,185,209,.28);background:rgba(14,40,58,.35);text-align:right">
+      <b style="display:block;font-size:.86rem;color:var(--glow);margin-bottom:8px;line-height:1.8">
+        توجه درباره مدارک پزشکی:
+      </b>
+      <p style="margin:0 0 8px;font-size:.82rem;line-height:1.95;color:var(--muted)">
+        اگر قبلاً مدارک پزشکی مربوط به همین مشکل یا بیماری را ارسال کرده‌اید، نیازی به ارسال مجدد آن‌ها نیست.
+      </p>
+      <p style="margin:0 0 8px;font-size:.82rem;line-height:1.95;color:var(--muted)">
+        اما اگر برای مشکل یا بیماری جدیدی نوبت می‌گیرید، لطفاً مدارک مربوط به همان مشکل جدید، مانند عکس دارو، نسخه یا لینک MRI را در این قسمت وارد کنید.
+      </p>
+      <p style="margin:0;font-size:.82rem;line-height:1.95;color:var(--muted)">
+        مدارک هر مراجعه جداگانه ثبت می‌شوند و مدارک قبلی شما محفوظ خواهند ماند.
+      </p>
+    </div>
     <div class="field">
       <input type="url" id="visit_mri_url" name="visit_mri_url" placeholder=" " maxlength="500" dir="ltr" style="text-align:left">
       <label for="visit_mri_url">لینک MRI جدید <span class="muted">(اختیاری)</span></label>

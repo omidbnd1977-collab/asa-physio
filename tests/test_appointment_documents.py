@@ -217,8 +217,13 @@ class TestVisitDocumentsBooking:
     def test_reserve_page_mentions_visit_documents(self, client, patient):
         html = client.get("/booking/reserve").text
         assert "مدارک پزشکی مربوط به این مراجعه" in html
+        assert "توجه درباره مدارک پزشکی:" in html
+        assert "نیازی به ارسال مجدد آن‌ها نیست" in html
+        assert "مدارک قبلی شما محفوظ خواهند ماند" in html
         assert "visit_docs" in html
         assert "visit_mri_url" in html
+        assert 'id="visitDocsNotice"' in html
+        assert 'dir="rtl"' in html
 
 
 class TestVisitDocumentsAdmin:
