@@ -71,6 +71,7 @@ def _clean():
         "messages",
         "sms_inbound",
         "sms_messages",
+        "appointment_documents",
         "appointments",
         "patient_sessions",
         "patients",

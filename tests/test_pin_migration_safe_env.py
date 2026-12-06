@@ -120,7 +120,7 @@ def test_settings_import_accepts_webhook_overrides_with_telegram_in_parent_value
 def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
 
-    Seed stops at 0017 so 0018..0021 are pending. The good path allowlists all four;
+    Seed stops at 0017 so 0018..0023 are pending. The good path allowlists all of them;
     Production pin still documents ALLOWED_MIG_VERSIONS=0018,0019 separately.
     """
     db_path = tmp_path / "mig.db"
@@ -206,7 +206,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "telegram" in (bad.stderr + bad.stdout)
 
     good = subprocess.run(
-        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
+        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022,0023"],
         cwd=ROOT,
         env=seed_env,
         capture_output=True,
@@ -220,6 +220,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "0020" in out
     assert "0021" in out
     assert "0022" in out
+    assert "0023" in out
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()

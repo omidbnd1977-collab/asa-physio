@@ -23,6 +23,7 @@ from . import (
     schemas,
     sms,
     staff_users,
+    visit_docs,
 )
 from . import (
     permissions as perms,
@@ -608,6 +609,19 @@ async def list_patients(
             limit=50,
         )
         appts.sort(key=lambda a: (a["slot_date"], a["slot_time"]))
+        docs_by = (
+            visit_docs.list_for_appointments([int(a["id"]) for a in appts]) if can_files else {}
+        )
+        appt_views = []
+        for a in appts:
+            view = full_appt(a, actor=actor)
+            if can_files:
+                view["documents"] = docs_by.get(int(a["id"]), [])
+                view["documents_count"] = len(view["documents"])
+            else:
+                view["documents"] = None
+                view["documents_count"] = None
+            appt_views.append(view)
         item: dict[str, Any] = {
             "public_id": p["public_id"],
             "full_name": p["full_name"],
@@ -620,7 +634,7 @@ async def list_patients(
             "mri_file": p["mri_file"] if can_files else None,
             "staff_note": p["staff_note"],
             "created_at": p["created_at"],
-            "appointments": [full_appt(a, actor=actor) for a in appts],
+            "appointments": appt_views,
             "history": clinical.history(actor, p["id"], limit=20) if can_clin else [],
             "clinical": clinical.summary(actor, p["id"]) if can_clin else None,
         }
@@ -893,6 +907,33 @@ async def view_mri(public_id: str, request: Request) -> Response:
     if not patient["mri_file"]:
         raise NotFound("فایل MRI ثبت نشده است.")
     path = patients.upload_path(patient["mri_file"])
+    if path is None:
+        raise NotFound("فایل پیدا نشد.")
+    return FileResponse(
+        path, headers={"Cache-Control": "private, no-store", "Content-Disposition": "inline"}
+    )
+
+
+# --------------------------------------------------------------------------
+# Per-visit appointment documents (never overwrite registration-time patient files)
+# --------------------------------------------------------------------------
+@router.get("/appointments/{public_id}/documents")
+async def appointment_documents(public_id: str, request: Request) -> dict[str, Any]:
+    actor = need(staff(request), perms.FILES_MANAGE)
+    appt = ownership.get_owned_appointment(actor, public_id)
+    return {"items": visit_docs.list_for_appointment(int(appt["id"]))}
+
+
+@router.get("/documents/{public_id}/file")
+async def appointment_document_file(public_id: str, request: Request) -> Response:
+    """Serve one visit attachment. Staff + files.manage + clinic ownership only."""
+    actor = need(staff(request), perms.FILES_MANAGE)
+    row = visit_docs.get_owned_document(public_id)
+    if not row or not row.get("stored_name"):
+        raise NotFound("فایل پیدا نشد.")
+    # Ensure the parent appointment/patient belongs to this clinic.
+    ownership.get_owned_appointment_by_id(actor, int(row["appointment_id"]))
+    path = visit_docs.resolve_file(row)
     if path is None:
         raise NotFound("فایل پیدا نشد.")
     return FileResponse(

@@ -640,8 +640,25 @@ RESERVE_BODY = """
 
   <div class="field hidden" id="noteWrap" style="margin-top:20px">
     <textarea id="note" placeholder=" " maxlength="500"></textarea>
-    <label for="note">یادداشت (اختیاری)</label>
-    <p class="hint">یادداشت ثبت‌نام را در صورت نیاز مرور یا تکمیل کنید.</p>
+    <label for="note">توضیحات مشکل یا بیماری این مراجعه <span class="muted">(اختیاری)</span></label>
+    <p class="hint">مدارک و توضیحات فقط به همین نوبت وصل می‌شوند و سوابق قبلی را عوض نمی‌کنند.</p>
+  </div>
+
+  <div id="visitDocsWrap" class="hidden" style="margin-top:18px">
+    <h2 class="ptitle" style="font-size:1.02rem;margin-bottom:8px">مدارک پزشکی مربوط به این مراجعه</h2>
+    <p class="hint" style="margin:0 0 12px">اختیاری — حداکثر ۳ فایل، هر فایل تا ۲ مگابایت (JPG، PNG، WEBP یا PDF).</p>
+    <div class="field">
+      <input type="url" id="visit_mri_url" name="visit_mri_url" placeholder=" " maxlength="500" dir="ltr" style="text-align:left">
+      <label for="visit_mri_url">لینک MRI جدید <span class="muted">(اختیاری)</span></label>
+      <p class="hint">فقط ذخیره می‌شود؛ دانلود خودکار انجام نمی‌شود.</p>
+      <p class="err-msg" id="e-visit_mri_url"></p>
+    </div>
+    <label class="filebox" id="visitFileBox" style="margin-top:8px">
+      <input type="file" id="visit_docs" accept="image/jpeg,image/png,image/webp,application/pdf" multiple hidden>
+      <b id="visitFileLabel">ارسال عکس نسخه، دارو یا مدارک</b>
+      <span class="hint" id="visitFileHint">می‌توانید تا ۳ فایل انتخاب کنید</span>
+    </label>
+    <p class="err-msg" id="e-visit_docs"></p>
   </div>
 
   <div id="confirmWrap" class="hidden" style="margin-top:20px">
@@ -714,6 +731,7 @@ function goReserveBack(){
     SEL_TIME=null;
     $('#confirmWrap').classList.add('hidden');
     $('#noteWrap').classList.add('hidden');
+    if($('#visitDocsWrap')) $('#visitDocsWrap').classList.add('hidden');
     $$('.slot').forEach(b=>b.classList.remove('on'));
     setReserveStep(2);
     return;
@@ -725,6 +743,7 @@ function goReserveBack(){
     $('#legend').classList.add('hidden');
     $('#confirmWrap').classList.add('hidden');
     $('#noteWrap').classList.add('hidden');
+    if($('#visitDocsWrap')) $('#visitDocsWrap').classList.add('hidden');
     $$('.daybtn').forEach(b=>b.classList.remove('on'));
     setReserveStep(1);
     return;
@@ -867,6 +886,7 @@ async function pickDay(date){
   $$('.daybtn').forEach(b=>b.classList.toggle('on',b.dataset.date===date));
   $('#confirmWrap').classList.add('hidden');
   $('#noteWrap').classList.add('hidden');
+  if($('#visitDocsWrap')) $('#visitDocsWrap').classList.add('hidden');
   $('#slotGrid').classList.add('hidden');
   $('#slotEmpty').classList.add('hidden');
   $('#slotError').classList.add('hidden');
@@ -923,11 +943,44 @@ function pickSlot(time,btn){
   $('#rTime').textContent=time;
   if(!$('#note').value) $('#note').value=REGISTER_NOTE;
   $('#noteWrap').classList.remove('hidden');
+  if($('#visitDocsWrap')) $('#visitDocsWrap').classList.remove('hidden');
   $('#confirmWrap').classList.remove('hidden');
   setReserveStep(3);
   $('#confirmWrap').scrollIntoView({behavior:'smooth',block:'nearest'});
   saveReserveDraft();
 }
+
+(function wireVisitDocs(){
+  const inp=$('#visit_docs'), box=$('#visitFileBox');
+  if(!inp||!box) return;
+  inp.addEventListener('change',()=>{
+    const files=[...inp.files];
+    if(files.length>3){
+      inp.value='';
+      flash('حداکثر ۳ فایل برای هر مراجعه مجاز است.',true);
+      $('#visitFileLabel').textContent='ارسال عکس نسخه، دارو یا مدارک';
+      $('#visitFileHint').textContent='می‌توانید تا ۳ فایل انتخاب کنید';
+      box.classList.remove('has');
+      return;
+    }
+    for(const f of files){
+      if(f.size>2*1024*1024){
+        inp.value='';
+        flash('حجم هر فایل نباید بیشتر از ۲ مگابایت باشد.',true);
+        return;
+      }
+    }
+    if(!files.length){
+      box.classList.remove('has');
+      $('#visitFileLabel').textContent='ارسال عکس نسخه، دارو یا مدارک';
+      $('#visitFileHint').textContent='می‌توانید تا ۳ فایل انتخاب کنید';
+      return;
+    }
+    box.classList.add('has');
+    $('#visitFileLabel').textContent='✓ '+files.map(f=>f.name).join('، ');
+    $('#visitFileHint').textContent=faDigits(files.length)+' فایل انتخاب شد — برای تغییر کلیک کنید';
+  });
+})();
 
 document.addEventListener('click',async e=>{
   const cancel=e.target.closest&&e.target.closest('.cancel-appt');
@@ -943,9 +996,20 @@ document.addEventListener('click',async e=>{
   const btn=e.target.closest&&e.target.closest('#bookBtn');
   if(!btn) return;
   if(!SEL_DATE||!SEL_TIME){flash('ابتدا تاریخ و ساعت را انتخاب کنید.',true);return;}
+  const mri=($('#visit_mri_url')&&$('#visit_mri_url').value.trim())||'';
+  if(mri && !/^https?:\/\/\S+\.\S+/.test(mri)){
+    flash('لینک MRI باید با http:// یا https:// شروع شود.',true); return;
+  }
+  const files=$('#visit_docs')? [...$('#visit_docs').files] : [];
+  if(files.length>3){flash('حداکثر ۳ فایل برای هر مراجعه مجاز است.',true);return;}
   await withBtn(btn,'در حال ثبت نوبت…',async()=>{
-    const r=await api('/api/portal/appointments',{method:'POST',body:{
-      slot_date:SEL_DATE, slot_time:SEL_TIME, note:$('#note').value.trim()}});
+    const fd=new FormData();
+    fd.append('slot_date',SEL_DATE);
+    fd.append('slot_time',SEL_TIME);
+    fd.append('note',($('#note')&&$('#note').value.trim())||'');
+    if(mri) fd.append('mri_link',mri);
+    files.forEach(f=>fd.append('docs',f));
+    const r=await api('/api/portal/appointments',{method:'POST',body:fd});
     if(!r.ok){
       flash((r.error.message||'ثبت نشد.')+(r.error.trace_id?' (کد: '+r.error.trace_id+')':''),true);
       if(r.error.code==='slot_full') pickDay(SEL_DATE);   // refresh the grid
