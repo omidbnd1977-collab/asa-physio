@@ -1,7 +1,8 @@
-"""Guards for the RC-1 pinned Production deploy (SCRIPT_SHA tooling only).
+"""Guards for the RC-2 pinned Production deploy (SCRIPT_SHA tooling only).
 
 These helpers are extracted into the external pin bundle and must not depend on
-application-tree files at APP_SHA.
+application-tree files at APP_SHA. Keep SMS/Reminder fail-closed proofs identical
+to RC-1; only the deploy allowlist/APP_SHA live in deploy_production_pin.sh.
 """
 
 from __future__ import annotations
@@ -26,7 +27,19 @@ PIN_MIGRATE_SAFE_ENV = {
 }
 
 RELEASE_REQUIRED_DIRS = ("api", "migrations", "public")
-RELEASE_REQUIRED_FILES = ("build_static.py", "GIT_SHA", "SCRIPT_SOURCE_SHA")
+RELEASE_REQUIRED_FILES = (
+    "build_static.py",
+    "GIT_SHA",
+    "SCRIPT_SOURCE_SHA",
+    "SCHEMA_MIGRATIONS",
+)
+INSTALL_DIRS = RELEASE_REQUIRED_DIRS
+INSTALL_FILES = ("build_static.py",)
+DEFAULT_EXPECTED_SCHEMA = 22
+RC1_FORBIDDEN_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+# Byte-identical install compares ignore these; rsync install also excludes them.
+INSTALL_NOISE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+INSTALL_NOISE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd"})
 
 BACKUP_BUNDLE_PREFIX = "asa-"
 BACKUP_OK_MARKER = "OK"
@@ -187,6 +200,192 @@ def verify_release_snapshot(reldir: Path) -> None:
             raise RuntimeError(f"release incomplete: empty file {name}")
 
 
+def read_release_schema_migrations(reldir: Path) -> int:
+    """Return SCHEMA_MIGRATIONS marker from a release snapshot."""
+    marker = reldir / "SCHEMA_MIGRATIONS"
+    if not marker.is_file():
+        raise FileNotFoundError(
+            f"release {reldir} missing SCHEMA_MIGRATIONS — refuse rollback without schema proof"
+        )
+    raw = marker.read_text(encoding="utf-8").strip()
+    if not raw.isdigit():
+        raise RuntimeError(f"invalid SCHEMA_MIGRATIONS in {reldir}: {raw!r}")
+    return int(raw)
+
+
+def read_release_git_sha(reldir: Path) -> str:
+    path = reldir / "GIT_SHA"
+    if not path.is_file():
+        raise FileNotFoundError(f"release {reldir} missing GIT_SHA")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def assert_rollback_release_compatible(
+    reldir: Path,
+    *,
+    expected_schema: int = DEFAULT_EXPECTED_SCHEMA,
+    forbid_git_sha: str | None = RC1_FORBIDDEN_SHA,
+) -> dict[str, str | int]:
+    """Fail closed unless release is marked for the expected schema and not a forbidden pin."""
+    verify_release_snapshot(reldir)
+    schema = read_release_schema_migrations(reldir)
+    if schema != expected_schema:
+        raise RuntimeError(
+            f"release {reldir.name} SCHEMA_MIGRATIONS={schema} "
+            f"(required {expected_schema}) — refusing incompatible code rollback"
+        )
+    git_sha = read_release_git_sha(reldir)
+    if forbid_git_sha and (git_sha == forbid_git_sha or git_sha.startswith(forbid_git_sha[:12])):
+        raise RuntimeError(
+            f"release {reldir.name} GIT_SHA={git_sha} is forbidden for schema-"
+            f"{expected_schema} rollback (RC-1 pin)"
+        )
+    return {"release": reldir.name, "schema": schema, "git_sha": git_sha}
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_install_noise(rel: Path) -> bool:
+    """Return True for Python caches/temp artifacts that must not fail verify/rollback."""
+    if any(part in INSTALL_NOISE_DIR_NAMES for part in rel.parts):
+        return True
+    name = rel.name
+    if name.endswith("~") or name.startswith(".#") or name.endswith(".tmp"):
+        return True
+    return rel.suffix.lower() in INSTALL_NOISE_SUFFIXES
+
+
+def iter_install_files(root: Path, *, include_noise: bool = False) -> list[Path]:
+    """Relative file paths under the install payload (deterministic order)."""
+    out: list[Path] = []
+    for name in INSTALL_DIRS:
+        base = root / name
+        if not base.is_dir():
+            raise FileNotFoundError(f"missing install dir: {base}")
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if not include_noise and is_install_noise(rel):
+                continue
+            out.append(rel)
+    for name in INSTALL_FILES:
+        path = root / name
+        if not path.is_file():
+            raise FileNotFoundError(f"missing install file: {path}")
+        out.append(path.relative_to(root))
+    return out
+
+
+def list_unexpected_live_files(live_root: Path, release_root: Path) -> list[str]:
+    """Non-noise live install files that are not part of the release payload."""
+    live_root = live_root.resolve()
+    release_root = release_root.resolve()
+    rel_set = {p.as_posix() for p in iter_install_files(release_root)}
+    extras: list[str] = []
+    for rel in iter_install_files(live_root):
+        key = rel.as_posix()
+        if key not in rel_set:
+            extras.append(key)
+    return extras
+
+
+def verify_live_matches_release(live_root: Path, reldir: Path) -> int:
+    """Require live install paths to match the release snapshot byte-for-byte.
+
+    ``__pycache__`` / ``*.pyc`` and similar noise may exist only on live and are ignored.
+    Real unexpected files (non-noise extras) fail closed — callers must preserve them
+    explicitly before an ``rsync --delete`` install; they are never deleted silently.
+    """
+    verify_release_snapshot(reldir)
+    live_root = live_root.resolve()
+    reldir = reldir.resolve()
+    expected = iter_install_files(reldir)
+    live_set = {p.as_posix() for p in iter_install_files(live_root)}
+    rel_set = {p.as_posix() for p in expected}
+    missing = sorted(rel_set - live_set)
+    extra = sorted(live_set - rel_set)
+    if missing or extra:
+        raise RuntimeError(
+            f"live install path set differs from release: missing={missing[:20]} extra={extra[:20]}"
+        )
+    mismatched: list[str] = []
+    for rel in expected:
+        live_path = live_root / rel
+        rel_path = reldir / rel
+        if _file_sha256(live_path) != _file_sha256(rel_path):
+            mismatched.append(rel.as_posix())
+            if len(mismatched) >= 20:
+                break
+    if mismatched:
+        raise RuntimeError(f"live files differ from release: {mismatched}")
+    return len(expected)
+
+
+def write_live_pre_snapshot_markers(
+    reldir: Path,
+    *,
+    git_sha: str,
+    script_source_sha: str,
+    schema_migrations: int,
+    dirty_count: int,
+    dirty_status: str,
+) -> None:
+    """Write validation markers for a live pre-RC2 rollback snapshot (no live mutate)."""
+    if not git_sha.strip():
+        raise ValueError("git_sha required")
+    if schema_migrations < 1:
+        raise ValueError("schema_migrations must be positive")
+    reldir.mkdir(parents=True, exist_ok=True)
+    (reldir / "GIT_SHA").write_text(git_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "SCRIPT_SOURCE_SHA").write_text(script_source_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "SCHEMA_MIGRATIONS").write_text(f"{schema_migrations}\n", encoding="utf-8")
+    (reldir / "HEAD_SHA").write_text(git_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "DIRTY_COUNT").write_text(f"{dirty_count}\n", encoding="utf-8")
+    (reldir / "DIRTY_STATUS").write_text(dirty_status.rstrip() + "\n", encoding="utf-8")
+    (reldir / "SOURCE").write_text("live-pre-rc2\n", encoding="utf-8")
+    (reldir / "INITIAL_ROLLBACK_TARGET").write_text("1\n", encoding="utf-8")
+
+
+def assert_live_pre_snapshot(
+    reldir: Path,
+    *,
+    expected_schema: int = DEFAULT_EXPECTED_SCHEMA,
+) -> dict[str, str | int]:
+    """Validate a live pre-install snapshot usable as schema-compatible rollback."""
+    verify_release_snapshot(reldir)
+    schema = read_release_schema_migrations(reldir)
+    if schema != expected_schema:
+        raise RuntimeError(
+            f"pre-snapshot {reldir.name} SCHEMA_MIGRATIONS={schema} "
+            f"(required {expected_schema} for initial Production rollback)"
+        )
+    source = (
+        (reldir / "SOURCE").read_text(encoding="utf-8").strip()
+        if (reldir / "SOURCE").is_file()
+        else ""
+    )
+    if source != "live-pre-rc2":
+        raise RuntimeError(f"pre-snapshot {reldir.name} missing SOURCE=live-pre-rc2")
+    if not (reldir / "INITIAL_ROLLBACK_TARGET").is_file():
+        raise RuntimeError(f"pre-snapshot {reldir.name} missing INITIAL_ROLLBACK_TARGET")
+    git_sha = read_release_git_sha(reldir)
+    dirty = (
+        (reldir / "DIRTY_COUNT").read_text(encoding="utf-8").strip()
+        if (reldir / "DIRTY_COUNT").is_file()
+        else ""
+    )
+    return {"release": reldir.name, "schema": schema, "git_sha": git_sha, "dirty_count": dirty}
+
+
 def migrate_safe_environ(base: dict[str, str] | None = None) -> dict[str, str]:
     """Return env for a pin-migrate subprocess: base copy + webhook/0 overlays.
 
@@ -230,10 +429,14 @@ def assert_backup_db_counts(
     *,
     patients: int,
     appointments: int,
-    sessions: int,
+    treatment_sessions: int,
     schema_migrations: int,
 ) -> None:
-    """Gunzip bundle DB and require live pre-counts to match (no restore/write)."""
+    """Gunzip bundle DB and require live pre-counts to match (no restore/write).
+
+    Counts clinical ``treatment_sessions`` (``0005_clinical_records.sql``),
+    not the auth ``sessions`` table from ``0001_init.sql``.
+    """
     import gzip
     import sqlite3
     import tempfile
@@ -253,7 +456,9 @@ def assert_backup_db_counts(
             got = {
                 "patients": conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0],
                 "appointments": conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0],
-                "sessions": conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+                "treatment_sessions": conn.execute(
+                    "SELECT COUNT(*) FROM treatment_sessions"
+                ).fetchone()[0],
                 "schema_migrations": conn.execute(
                     "SELECT COUNT(*) FROM schema_migrations"
                 ).fetchone()[0],
@@ -263,7 +468,7 @@ def assert_backup_db_counts(
     expected = {
         "patients": patients,
         "appointments": appointments,
-        "sessions": sessions,
+        "treatment_sessions": treatment_sessions,
         "schema_migrations": schema_migrations,
     }
     if got != expected:
@@ -288,6 +493,57 @@ def _cmd_verify_release(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_assert_rollback_release(args: argparse.Namespace) -> int:
+    info = assert_rollback_release_compatible(
+        Path(args.reldir),
+        expected_schema=args.expected_schema,
+        forbid_git_sha=args.forbid_git_sha or None,
+    )
+    print(f"rollback_release_ok={info['release']}")
+    print(f"schema={info['schema']}")
+    print(f"git_sha={info['git_sha']}")
+    return 0
+
+
+def _cmd_verify_live_install(args: argparse.Namespace) -> int:
+    n = verify_live_matches_release(Path(args.live_root), Path(args.reldir))
+    print(f"live_matches_release files={n}")
+    return 0
+
+
+def _cmd_list_unexpected_live_files(args: argparse.Namespace) -> int:
+    extras = list_unexpected_live_files(Path(args.live_root), Path(args.release_root))
+    for rel in extras:
+        print(rel)
+    print(f"unexpected_count={len(extras)}")
+    return 0
+
+
+def _cmd_write_live_pre_snapshot_markers(args: argparse.Namespace) -> int:
+    write_live_pre_snapshot_markers(
+        Path(args.reldir),
+        git_sha=args.git_sha,
+        script_source_sha=args.script_source_sha,
+        schema_migrations=args.schema_migrations,
+        dirty_count=args.dirty_count,
+        dirty_status=args.dirty_status,
+    )
+    print(f"pre_snapshot_markers_written={args.reldir}")
+    return 0
+
+
+def _cmd_assert_live_pre_snapshot(args: argparse.Namespace) -> int:
+    info = assert_live_pre_snapshot(
+        Path(args.reldir),
+        expected_schema=args.expected_schema,
+    )
+    print(f"pre_snapshot_ok={info['release']}")
+    print(f"schema={info['schema']}")
+    print(f"git_sha={info['git_sha']}")
+    print(f"dirty_count={info['dirty_count']}")
+    return 0
+
+
 def _cmd_select_backup(args: argparse.Namespace) -> int:
     bundle = select_latest_ok_backup_bundle(Path(args.backup_dir))
     print(bundle)
@@ -299,7 +555,7 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
         Path(args.bundle),
         patients=args.patients,
         appointments=args.appointments,
-        sessions=args.sessions,
+        treatment_sessions=args.treatment_sessions,
         schema_migrations=args.schema_migrations,
     )
     print("backup_counts_match")
@@ -307,7 +563,7 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RC-1 production pin deploy guards")
+    parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_sms = sub.add_parser("assert-sms", help="Prove SMS/notify/reminder safety from unit files")
@@ -324,6 +580,68 @@ def main(argv: list[str] | None = None) -> int:
     p_rel.add_argument("reldir", help="Path to releases/<id>")
     p_rel.set_defaults(func=_cmd_verify_release)
 
+    p_rb = sub.add_parser(
+        "assert-rollback-release",
+        help="Require SCHEMA_MIGRATIONS marker + refuse forbidden GIT_SHA (e.g. RC-1)",
+    )
+    p_rb.add_argument("reldir", help="Path to releases/<id>")
+    p_rb.add_argument(
+        "--expected-schema",
+        type=int,
+        default=DEFAULT_EXPECTED_SCHEMA,
+        help="Required SCHEMA_MIGRATIONS value (default 22)",
+    )
+    p_rb.add_argument(
+        "--forbid-git-sha",
+        default=RC1_FORBIDDEN_SHA,
+        help="Refuse this GIT_SHA prefix/exact (empty to disable)",
+    )
+    p_rb.set_defaults(func=_cmd_assert_rollback_release)
+
+    p_live = sub.add_parser(
+        "verify-live-install",
+        help="Require live api/migrations/public/build_static.py match a release snapshot",
+    )
+    p_live.add_argument("live_root", help="Application WorkingDirectory (e.g. /opt/asa-physio)")
+    p_live.add_argument("reldir", help="Path to releases/<id>")
+    p_live.set_defaults(func=_cmd_verify_live_install)
+
+    p_ex = sub.add_parser(
+        "list-unexpected-live-files",
+        help="Print non-noise live install files absent from a release/stage tree",
+    )
+    p_ex.add_argument("live_root", help="Application WorkingDirectory")
+    p_ex.add_argument("release_root", help="Stage or releases/<id> directory")
+    p_ex.set_defaults(func=_cmd_list_unexpected_live_files)
+
+    p_pre = sub.add_parser(
+        "write-live-pre-snapshot-markers",
+        help="Write SCHEMA/HEAD/DIRTY markers for a live pre-RC2 rollback snapshot",
+    )
+    p_pre.add_argument("reldir", help="Destination releases/<id> directory")
+    p_pre.add_argument("--git-sha", required=True)
+    p_pre.add_argument("--script-source-sha", required=True)
+    p_pre.add_argument("--schema-migrations", type=int, required=True)
+    p_pre.add_argument("--dirty-count", type=int, required=True)
+    p_pre.add_argument(
+        "--dirty-status",
+        required=True,
+        help="Literal dirty|clean or short status summary (no secrets)",
+    )
+    p_pre.set_defaults(func=_cmd_write_live_pre_snapshot_markers)
+
+    p_pre_ok = sub.add_parser(
+        "assert-live-pre-snapshot",
+        help="Validate live pre-RC2 snapshot markers + SCHEMA_MIGRATIONS",
+    )
+    p_pre_ok.add_argument("reldir", help="Path to releases/<id>")
+    p_pre_ok.add_argument(
+        "--expected-schema",
+        type=int,
+        default=DEFAULT_EXPECTED_SCHEMA,
+    )
+    p_pre_ok.set_defaults(func=_cmd_assert_live_pre_snapshot)
+
     p_bak = sub.add_parser(
         "select-backup",
         help="Print newest complete asa-<stamp> backup bundle path (OK+manifest)",
@@ -338,7 +656,13 @@ def main(argv: list[str] | None = None) -> int:
     p_cnt.add_argument("bundle", help="Path to asa-<stamp> bundle directory")
     p_cnt.add_argument("--patients", type=int, required=True)
     p_cnt.add_argument("--appointments", type=int, required=True)
-    p_cnt.add_argument("--sessions", type=int, required=True)
+    p_cnt.add_argument(
+        "--treatment-sessions",
+        type=int,
+        required=True,
+        dest="treatment_sessions",
+        help="Expected COUNT(*) FROM treatment_sessions",
+    )
     p_cnt.add_argument("--schema-migrations", type=int, required=True)
     p_cnt.set_defaults(func=_cmd_assert_backup_counts)
 

@@ -1,66 +1,120 @@
 # لایه ۰۵ — انتشار و مسیر بازگشت
 
-## انتشار Production برای RC-1 (تنها مسیر مجاز)
+## انتشار Production برای RC-2 (مسیر مجاز فعلی)
 
-برای این RC، مسیرهای عمومی زیر **غیرمجاز** هستند و نباید روی Production اجرا شوند:
+برای RC-2 (catch-up اسکیمای SMS تا migration `0022`، **بدون** `0023` مدارک مراجعه)، مسیرهای عمومی زیر **غیرمجاز** هستند و نباید روی Production اجرا شوند:
 
 - `make deploy ENV=production`
 - `ops/deploy.sh production`
 
-آن مسیرها migration نامحدود، prune روی `releases/`، و فرض‌های SMS/systemd ناسازگار با پین RC-1 دارند.
+آن مسیرها migration نامحدود، prune روی `releases/`، و فرض‌های SMS/systemd ناسازگار با پین دارند.
 Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده کند؛ Production این RC فقط از مسیر پین زیر.
 
-### انتشار پین‌شده RC-1 روی Production (جداسازی APP_SHA و SCRIPT_SHA)
+### جداسازی APP_SHA و SCRIPT_SHA (الگوی امن RC-1، مقادیر RC-2)
 
-- **کد برنامه:** دقیقاً `39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635`
-- **ابزار Deploy:** از commit اصلاحی (مثلاً `f702119…` یا فرزندش که `ops/deploy_production_pin.sh` را دارد) با `git show` به پوشهٔ **خارج از** tree اپ استخراج می‌شود.
+- **کد برنامه (APP_SHA):** دقیقاً `7db56b68d74a330650bb1fad7c03dfccfaae2c16`  
+  (شامل migrationهای `0020`…`0022`؛ **فاقد** `0023_appointment_documents.sql`؛ tip فعلی `main` پس از جمعهٔ بسته‌شدهٔ هفتگی)
+- **ابزار Deploy (SCRIPT_SHA):** commit tooling پین RC-2 که `ops/deploy_production_pin.sh` را با allowlist `0018…0022` و `EXPECTED_MIG_COUNT=22` و `REQUIRED_SHA` برابر همین APP_SHA دارد. باید **descendant** از APP_SHA باشد.
+- پین اسکریپت هر migration خارج از allowlist (از جمله `0023` اگر در tree ظاهر شود) را fail-closed رد می‌کند.
 
-اگر `git show 39bfa4d3` روی VPS خطای `bad object` داد، اول objectها را بیاورید:
+اگر `git show 7db56b68` روی VPS خطای `bad object` داد، فقط objectها را بیاورید (**بدون** checkout/reset/clean/pull روی tree زنده):
 
 ```bash
 cd /opt/asa-physio
 git fetch origin main
-# و/یا fetch commit اصلاحی Deploy اگر هنوز روی main نیست
-git cat-file -t 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
+# و/یا fetch commit tooling پین RC-2 اگر هنوز روی main نیست
+git cat-file -t 7db56b68d74a330650bb1fad7c03dfccfaae2c16
 git cat-file -t <SCRIPT_SHA>
 ```
 
-سپس **بدون مخلوط کردن treeها**:
+سپس **بدون عوض کردن HEAD با checkout**:
 
 ```bash
 # 1) استخراج ابزار Deploy از SCRIPT_SHA — HEAD اپ عوض نمی‌شود
 export APP_REPO=/opt/asa-physio
 export PIN_BUNDLE_DIR=/opt/asa-physio-pin-bundle
-export SCRIPT_SHA=<commit-containing-deploy_production_pin.sh>
+export SCRIPT_SHA=<rc2-pin-tooling-commit>
 git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
   | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
 
-# 2) tree اپ را روی APP_SHA بگذارید (نه reset --hard؛ checkout detached کافی است)
-git -C "$APP_REPO" checkout --detach 39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635
-
-# 3) Deploy را از bundle بیرونی اجرا کنید
+# 2) Deploy را از bundle بیرونی اجرا کنید (git archive → stage → verify → install)
 CONFIRM_PRODUCTION=YES \
 APP_REPO=/opt/asa-physio \
 SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 ```
 
-اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل (اسکریپت +
-`production_pin_guards.py`) همان blobهای `SCRIPT_SOURCE_SHA` هستند، و `HEAD` اپ باید
-دقیقاً `39bfa4d3…` و working tree تمیز باشد. قبل از هر تغییر، SHAی HEAD و وضعیت سرویس
-`asa-physio` ثبت و چاپ می‌شود. فقط migrationهای `0018`/`0019`، backup تأییدشده، و
-`systemctl restart asa-physio`. ایمنی SMS از فایل unit + `EnvironmentFile`ها ثابت
-می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`، `REMINDER_BACKGROUND=0`)؛
-در غیر این صورت انتشار متوقف می‌شود. کپی Release fail-closed است و این مسیر
-Releaseهای قبلی را حذف نمی‌کند. Restore DB بدون مجوز جدا انجام نمی‌شود.
+### نصب زنده (systemd WorkingDirectory)
 
-## بازگشت
+`asa-physio.service` از `WorkingDirectory=/opt/asa-physio` و `uvicorn api.main:app` اجرا می‌شود. پین RC-2:
+
+1. **Snapshot اولیه (قبل از هر جایگزینی):** از چهار مسیر زنده `api/`، `migrations/`، `public/`، `build_static.py` یک `releases/pre-rc2-live-<stamp>-<head>/` می‌سازد با `SCHEMA_MIGRATIONS=22`، `GIT_SHA`/`HEAD_SHA` واقعی، و `DIRTY_COUNT`/`DIRTY_STATUS` — بدون تغییر فایل زنده. این همان **initial rollback target** است (حتی اگر Release قدیمی `…-39bfa4d` فاقد marker باشد).
+2. payload را از `APP_SHA` با `git archive` در `data/.pin-stage-<id>/` می‌سازد (بدون `git checkout`).
+3. `public/` را داخل stage می‌سازد و checksum migrationهای `0018`…`0022` را ثابت می‌کند.
+4. **`ruff` + `pytest` فقط داخل stage** اجرا می‌شوند؛ تا موفقیت آن‌ها هیچ مسیر زنده‌ای جایگزین نمی‌شود. شکست stage → abort بدون نصب.
+5. snapshot RC-2 را در `releases/<id>/` می‌نویسد (`SCHEMA_MIGRATIONS=22`).
+6. مسیرهای زنده + فایل‌های واقعیِ خارج از payload را صریحاً در `data/local-preserve-<id>/` نگه می‌دارد (`__pycache__`/`*.pyc` در verify نادیده؛ فایل ناشناخته بی‌صدا حذف نمی‌شود).
+7. فقط این‌ها را در مسیر اصلی نصب می‌کند: `api/`، `migrations/`، `public/`، `build_static.py`.
+8. پس از `verify-live-install`: migrate allowlist → **فقط** `systemctl restart asa-physio` → `readyz` / `healthz` / `/booking`.
+9. شکست هر مرحلهٔ پس از شروع نصب → rollback کد به `pre-rc2-live-…` (بدون DB restore).
+
+`data/` (جز backup/preserve/stage)، `.env*`، backupها و سایر فایل‌های بیرون از چهار مسیر نصب دست‌نخورده می‌مانند؛ `git reset/clean/checkout/pull` اجرا نمی‌شود.
+
+اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل
+(`deploy_production_pin.sh` + `production_pin_guards.py` + `rollback.sh`) همان blobهای
+`SCRIPT_SOURCE_SHA` هستند. Rollback خودکار/دستی Production باید از همین باندل باشد، نه از
+`/opt/asa-physio/ops/rollback.sh` (که ممکن است ابزار APP_SHA/RC-1 باشد). قبل از هر تغییر،
+SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود. ایمنی SMS از فایل unit +
+`EnvironmentFile`ها ثابت می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`،
+`REMINDER_BACKGROUND=0`). Restore DB بدون مجوز جدا انجام نمی‌شود.
+
+### RC-1 (تاریخی)
+
+پین قبلی APP_SHA=`39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635` با allowlist فقط `0018,0019` و
+`EXPECTED_MIG_COUNT=19` بود. برای انتشار جدید از RC-2 استفاده کنید؛ دستورهای RC-1 را
+دوباره روی Production اجرا نکنید مگر برای بازیابی اضطراری با طرح جدا.
+
+## بازگشت کد پس از RC-2
+
+از **باندل خارجی SCRIPT_SHA** استفاده کنید (نه `ops/rollback.sh` داخل APP_REPO):
+
 ```bash
-make rollback                   # به نسخه‌ی قبلی
-ops/rollback.sh <release-id>    # به یک نسخه‌ی مشخص
+export APP_REPO=/opt/asa-physio
+export PIN_BUNDLE_DIR=/opt/asa-physio-pin-bundle
+export SCRIPT_SHA=<rc2-pin-tooling-commit>   # e.g. tip of PR #55
+
+# اگر باندل را ندارید، دوباره extract کنید (HEAD اپ عوض نمی‌شود):
+git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
+  | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
+
+ENVNAME=production EXPECTED_SCHEMA=22 FORBID_GIT_SHA= \
+APP_REPO="$APP_REPO" \
+GUARDS_PY="$PIN_BUNDLE_DIR/production_pin_guards.py" \
+REQUIRE_BUNDLE_GUARDS=1 \
+  bash "$PIN_BUNDLE_DIR/rollback.sh" <release-id>
+# معمولاً: pre-rc2-live-<stamp>-<head> که پین قبل از نصب ساخته است
 ```
-`CURRENT_RELEASE` نسخه‌ی فعال را دارد. مسیر پین RC-1 Releaseهای قدیمی را prune
-نمی‌کند؛ برای rollback دستی به یک `releases/<id>` موجود تکیه کنید.
+
+روی Production، rollback باندل:
+
+- با `APP_REPO` و `GUARDS_PY` صریح روی `/opt/asa-physio` کار می‌کند
+- مسیرهای زنده را قبل از جایگزینی در `data/local-preserve-rollback-<stamp>/` نگه می‌دارد
+- `api/` + `migrations/` + `public/` + `build_static.py` را از `releases/<id>/` نصب می‌کند
+- با `systemctl restart asa-physio` ری‌استارت می‌کند (نه `ops/serve.sh`)
+- فقط releaseهایی با `SCHEMA_MIGRATIONS=22` را می‌پذیرد (برای pre-rc2-live معمولاً `FORBID_GIT_SHA=` خالی)
+- اگر `readyz`/`healthz` بعد از rollback شکست بخورد، اسکریپت با خطا خارج می‌شود (DB restore نمی‌شود)
+- دیتابیس را restore نمی‌کند
+
+`CURRENT_RELEASE` نسخه‌ی فعال را دارد. مسیر پین Releaseهای قدیمی را prune نمی‌کند.
+
+Break-glass (فقط با تأیید صریح): `FORCE_INCOMPATIBLE_ROLLBACK=YES` گارد schema/GIT_SHA را رد می‌کند.
+
+### سازگاری rollback (مهم)
+
+- بازگشت کد، **migration را برنمی‌گرداند**. بعد از اعمال `0020`…`0022`، اسکیما روی ۲۲ می‌ماند.
+- **Rollback امن مفروض:** فقط به یک `releases/<id>` با `SCHEMA_MIGRATIONS=22` (نسل RC-2).
+- **Rollback به کد RC-1 (`39bfa4d3…`) پس از migrateهای RC-2 امن فرض نمی‌شود** مگر با اثبات سازگاری جدا. بدون آن اثبات، فقط restore DB از backup پیش از migrate با مجوز جدا مجاز است.
+- اگر `readyz` بعد از restart شکست خورد: پین با `bash $PIN_BUNDLE_DIR/rollback.sh` به `pre-rc2-live-…` برمی‌گردد؛ اگر خود rollback یا health بعد از آن شکست بخورد، deploy با خطا می‌ایستد (بدون DB restore). دستور دستی همان باندل بالاست.
 
 ## این مسیر واقعاً استفاده شده است
 

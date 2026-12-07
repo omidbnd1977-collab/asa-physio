@@ -120,8 +120,8 @@ def test_settings_import_accepts_webhook_overrides_with_telegram_in_parent_value
 def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
 
-    Seed stops at 0017 so 0018..0021 are pending. The good path allowlists all four;
-    Production pin still documents ALLOWED_MIG_VERSIONS=0018,0019 separately.
+    Seed stops at 0017 so 0018..0022 are pending. The good path allowlists RC-2
+    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0022.
     """
     db_path = tmp_path / "mig.db"
     # Seed through 0017 so 0018+ are pending for the --only allowlist exercise.
@@ -220,6 +220,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "0020" in out
     assert "0021" in out
     assert "0022" in out
+    assert "0023" not in out
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()
@@ -231,7 +232,20 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "ops.backup_core verify" in text
     assert "assert-sms" in text
     assert "assert-backup-counts" in text
-    assert 'ALLOWED_MIG_VERSIONS="0018,0019"' in text
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in text
+    assert "EXPECTED_MIG_COUNT=22" in text
+    assert "assert m==22" in text
+    assert "0023_appointment_documents.sql" in text  # explicit refuse guard
+    assert "patients count changed" in text
+    assert "appointments count changed" in text
+    assert "treatment_sessions count changed" in text
+    assert 'count_sql "$DB_PATH" treatment_sessions' in text
+    assert "--treatment-sessions" in text
+    assert "git archive" in text
+    assert "verify-live-install" in text
+    assert "systemctl restart" in text
+    assert "git checkout " not in text
+    assert "checkout --detach" not in text
     # Safe migrate block immediately around api.db
     assert "env \\" in text
     assert "NOTIFY_PROVIDER=webhook \\" in text
@@ -243,3 +257,19 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "sed -i" not in migrate_section
     assert "tee" not in migrate_section.lower()
     assert '"./.env.${ENVNAME}"' in text
+
+
+def test_rollback_script_uses_systemd_on_production_and_guards_schema():
+    text = (ROOT / "ops" / "rollback.sh").read_text(encoding="utf-8")
+    assert '"$ENVNAME" == "production"' in text
+    assert "systemctl restart" in text
+    assert "assert-rollback-release" in text
+    assert "verify-live-install" in text
+    assert "SCHEMA_MIGRATIONS" in text
+    assert "ops/serve.sh restart" in text  # non-production path retained
+    assert "database was not restored" in text
+    assert 'APP_REPO="${APP_REPO:-}"' in text
+    assert 'GUARDS_PY="${GUARDS_PY:-}"' in text
+    assert "REQUIRE_BUNDLE_GUARDS" in text
+    assert "still unhealthy after rollback" in text
+    assert "healthz failed after rollback" in text

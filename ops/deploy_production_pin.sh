@@ -1,39 +1,53 @@
 #!/usr/bin/env bash
-# Pinned Production deploy for ASA Physio RC-1 SMS attendance merge.
+# Pinned Production deploy for ASA Physio RC-2 (SMS schema catch-up through 0022).
 #
 # Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
-# against an application tree whose HEAD is exactly APP_SHA / REQUIRED_SHA.
+# against APP_REPO (/opt/asa-physio). systemd runs uvicorn from WorkingDirectory=APP_REPO,
+# so this script stages APP_SHA bytes, verifies+tests them, then installs into live paths.
 #
-# Does NOT: fetch, checkout, reset --hard, switch branches, prune old releases,
-# or restore the database.
+# Does NOT: git fetch/pull/checkout/reset/clean, prune old releases/backups, or restore DB.
+# Does NOT require HEAD==APP_SHA or a clean worktree.
+#
+# Phase order (fail closed; live files unchanged until stage tests pass):
+#   1) preflight + SMS proof + DB backup
+#   2) snapshot live api/migrations/public/build_static.py → releases/pre-rc2-live-…
+#      with SCHEMA_MIGRATIONS=<live count>, HEAD, dirty markers (no live mutate)
+#   3) git archive APP_SHA → stage; build static; checksum migrations
+#   4) ruff + pytest INSIDE stage (before any live replace)
+#   5) snapshot stage → releases/<rc2-id>/
+#   6) preserve live extras explicitly; install stage → live; verify-live-install
+#   7) migrate allowlist; systemctl restart; readyz/healthz/booking
+#   8) any post-install failure → code rollback to pre-rc2-live snapshot (no DB restore)
 #
 # Usage:
 #   CONFIRM_PRODUCTION=YES \
 #   APP_REPO=/opt/asa-physio \
 #   SCRIPT_SOURCE_SHA=<deploy-fix-commit> \
 #   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
-#
-# Guarantees:
-# - running script (+ guards module) bytes match git blobs at SCRIPT_SOURCE_SHA
-# - APP_REPO HEAD equals REQUIRED_SHA exactly and working tree is clean
-# - verified backup bundle (asa-<stamp>/ + ops.backup_core verify) before migrate
-# - migrations ONLY 0018 + 0019 (checksum-pinned); any other pending aborts
-# - SMS/notify/reminder proven safe from unit file + EnvironmentFile (fail-closed)
-# - on failure: suggest code rollback; does NOT restore the DB
 set -euo pipefail
 
-REQUIRED_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+REQUIRED_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 ENVNAME="production"
-ALLOWED_MIG_VERSIONS="0018,0019"
-EXPECTED_MIG_COUNT=19
+ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"
+EXPECTED_MIG_COUNT=22
 MIG_0018="migrations/0018_patient_sms_consent.sql"
 MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
-# SHA-256 of migration bodies at REQUIRED_SHA (git show <sha>:path | sha256sum)
+MIG_0020="migrations/0020_sms_live_eligible.sql"
+MIG_0021="migrations/0021_sms_admin_live_unique.sql"
+MIG_0022="migrations/0022_sms_uncertain_idempotent_cost.sql"
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
+CHECKSUM_0020="1525aeaa8d09d7a15737e617a078c367fc5260b2ddaca5c0c854e8ff8d0c2e50"
+CHECKSUM_0021="91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
+CHECKSUM_0022="1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 GUARDS_RELPATH="ops/production_pin_guards.py"
+ROLLBACK_RELPATH="ops/rollback.sh"
 UNIT_NAME="asa-physio"
+INSTALL_DIRS=(api migrations public)
+INSTALL_FILES=(build_static.py)
+RC1_FORBIDDEN_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --exclude '.pytest_cache/')
 
 die() { echo "✘ $*" >&2; exit 1; }
 log() { echo "▸ $*"; }
@@ -42,7 +56,7 @@ log() { echo "▸ $*"; }
   "refusing to run: set CONFIRM_PRODUCTION=YES for explicit production approval"
 
 APP_REPO="${APP_REPO:-}"
-[[ -n "$APP_REPO" ]] || die "set APP_REPO to the application checkout (detached at $REQUIRED_SHA)"
+[[ -n "$APP_REPO" ]] || die "set APP_REPO to the production application directory"
 [[ -d "$APP_REPO/.git" || -f "$APP_REPO/.git" ]] || die "APP_REPO is not a git work tree"
 APP_REPO="$(cd "$APP_REPO" && pwd -P)"
 
@@ -52,15 +66,20 @@ SCRIPT_SOURCE_SHA="$(git -C "$APP_REPO" rev-parse --verify "${SCRIPT_SOURCE_SHA}
   || die "cannot resolve SCRIPT_SOURCE_SHA"
 
 git -C "$APP_REPO" cat-file -t "$REQUIRED_SHA" >/dev/null 2>&1 \
-  || die "missing app pin object $REQUIRED_SHA in APP_REPO"
+  || die "missing app pin object $REQUIRED_SHA in APP_REPO — fetch origin main (objects only)"
 git -C "$APP_REPO" merge-base --is-ancestor "$REQUIRED_SHA" "$SCRIPT_SOURCE_SHA" \
   || die "SCRIPT_SOURCE_SHA must be a descendant of app pin $REQUIRED_SHA"
 
-# Prove this running file is exactly the blob from SCRIPT_SOURCE_SHA (not a mixed tree copy).
 SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
 BUNDLE_DIR="$(dirname "$SELF")"
 GUARDS_PY="$BUNDLE_DIR/production_pin_guards.py"
+ROLLBACK_SH="$BUNDLE_DIR/rollback.sh"
 [[ -f "$GUARDS_PY" ]] || die "missing $GUARDS_PY next to deploy script — re-extract the pin bundle"
+[[ -f "$ROLLBACK_SH" ]] || die "missing $ROLLBACK_SH next to deploy script — re-extract the pin bundle"
+# Pin tooling must live outside APP_REPO so an old in-tree ops/rollback.sh is never used.
+case "$BUNDLE_DIR" in
+  "$APP_REPO"|"$APP_REPO"/*) die "pin bundle must not be inside APP_REPO ($APP_REPO)" ;;
+esac
 
 verify_blob() {
   local relpath="$1" file="$2"
@@ -75,6 +94,10 @@ verify_blob() {
 
 verify_blob "$SCRIPT_RELPATH" "$SELF"
 verify_blob "$GUARDS_RELPATH" "$GUARDS_PY"
+verify_blob "$ROLLBACK_RELPATH" "$ROLLBACK_SH"
+echo "   pin_bundle_dir=${BUNDLE_DIR}"
+echo "   pin_rollback=${ROLLBACK_SH}"
+echo "   pin_guards=${GUARDS_PY}"
 
 cd "$APP_REPO"
 
@@ -85,21 +108,29 @@ set -a
 set +a
 : "${SECRET_KEY:?SECRET_KEY must be set in .env.${ENVNAME}}"
 
-# --- Preflight identity (before any mutate): record HEAD + service; fail closed ---
-log "preflight identity (before any change)"
+log "preflight identity (before any change; no git checkout/reset/clean/pull)"
 HEAD_SHA="$(git rev-parse HEAD)" || die "cannot record HEAD SHA"
 [[ -n "$HEAD_SHA" ]] || die "empty HEAD SHA"
 echo "   recorded_head=${HEAD_SHA}"
-[[ "$HEAD_SHA" == "$REQUIRED_SHA" ]] || die \
-  "APP_REPO HEAD is ${HEAD_SHA}, required ${REQUIRED_SHA} — checkout that commit yourself (no auto checkout)"
-
-if [[ -n "$(git status --porcelain)" ]]; then
-  die "working tree is dirty — deploy pin will not modify git state"
+echo "   required_app_sha=${REQUIRED_SHA}"
+if [[ "$HEAD_SHA" != "$REQUIRED_SHA" ]]; then
+  echo "   note: HEAD differs from APP_SHA — install uses git archive of APP_SHA (no checkout)"
 fi
-echo "   recorded_working_tree=clean"
+DIRTY_PORCELAIN="$(git status --porcelain || true)"
+DIRTY_COUNT="$(printf '%s\n' "$DIRTY_PORCELAIN" | sed '/^$/d' | wc -l | tr -d ' ')"
+if [[ "$DIRTY_COUNT" == "0" ]]; then
+  DIRTY_STATUS="clean"
+else
+  DIRTY_STATUS="dirty"
+fi
+echo "   recorded_dirty_paths=${DIRTY_COUNT}"
+echo "   recorded_dirty_status=${DIRTY_STATUS}"
+PREV_RELEASE="$(cat CURRENT_RELEASE 2>/dev/null || true)"
+echo "   recorded_previous_release=${PREV_RELEASE:-<none>}"
 
 command -v systemctl >/dev/null 2>&1 \
   || die "systemctl required for Production pin deploy (SMS safety + restart)"
+command -v rsync >/dev/null 2>&1 || die "rsync required for staged install"
 
 SERVICE_STATE="$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
 [[ -n "$SERVICE_STATE" ]] || die "cannot record systemctl is-active for $UNIT_NAME"
@@ -121,7 +152,6 @@ echo "   recorded_unit_fragment=${FRAGMENT_PATH}"
 DROP_IN_PATHS="$(systemctl show "$UNIT_NAME" -p DropInPaths --value 2>/dev/null || true)"
 echo "   recorded_unit_drop_ins=${DROP_IN_PATHS:-<none>}"
 
-# Prove SMS/notify/reminder from real unit + EnvironmentFile (not systemctl Environment alone).
 log "prove SMS/Reminder safety from unit + EnvironmentFile"
 SMS_ARGS=(--fragment "$FRAGMENT_PATH")
 # shellcheck disable=SC2206
@@ -135,9 +165,6 @@ python3 "$GUARDS_PY" assert-sms "${SMS_ARGS[@]}" \
   || die "SMS/Reminder safety not proven — refusing deploy (will not enable live SMS/Reminder)"
 
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
-[[ -f "$MIG_0018" && -f "$MIG_0019" ]] || die "pinned migration files missing from app tree"
-[[ "$(sha_file "$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
-[[ "$(sha_file "$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
 
 DB_PATH="${DB_PATH:-data/asa.db}"
 BACKUP_DIR="${BACKUP_DIR:-data/backups}"
@@ -158,95 +185,308 @@ PY
 log "pre-counts from live DB"
 PRE_PATIENTS="$(count_sql "$DB_PATH" patients)"
 PRE_APPTS="$(count_sql "$DB_PATH" appointments)"
-PRE_SESSIONS="$(count_sql "$DB_PATH" sessions)"
+PRE_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 PRE_MIG="$(count_sql "$DB_PATH" schema_migrations)"
-echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} sessions=${PRE_SESSIONS} schema_migrations=${PRE_MIG}"
-[[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" ]] || die \
-  "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..19)"
+echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} treatment_sessions=${PRE_TREATMENT_SESSIONS} schema_migrations=${PRE_MIG}"
+[[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" \
+   || "$PRE_MIG" == "20" || "$PRE_MIG" == "21" || "$PRE_MIG" == "22" ]] || die \
+  "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..22)"
+# Initial rollback target must be schema-22 because Production DB is already on 22
+# (or will only be rolled back for code after a no-op migrate). Refuse otherwise.
+[[ "$PRE_MIG" == "$EXPECTED_MIG_COUNT" ]] || die \
+  "live schema_migrations=${PRE_MIG}; RC-2 initial rollback snapshot requires ${EXPECTED_MIG_COUNT}"
 
 log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
-# BACKUP_KEEP=0 → ops.backup_core skips retention prune (keep < 1).
-# Pin deploy must never delete prior production backups.
 BACKUP_KEEP=0 ops/backup.sh
 BACKUP="$(python3 "$GUARDS_PY" select-backup "$BACKUP_DIR")" \
   || die "no complete OK backup bundle after ops/backup.sh (expected asa-<stamp>/)"
 [[ -d "$BACKUP" ]] || die "selected backup is not a directory: $BACKUP"
-# Official verify: OK marker, manifest, SHA256 sidecars, integrity_check=ok
 python3 -m ops.backup_core verify "$BACKUP" \
   || die "ops.backup_core verify failed for $BACKUP — refusing migrate"
 python3 "$GUARDS_PY" assert-backup-counts "$BACKUP" \
   --patients "$PRE_PATIENTS" \
   --appointments "$PRE_APPTS" \
-  --sessions "$PRE_SESSIONS" \
+  --treatment-sessions "$PRE_TREATMENT_SESSIONS" \
   --schema-migrations "$PRE_MIG" \
   || die "backup row counts do not match live DB — refusing migrate"
 echo "   backup_bundle=${BACKUP}"
 
-log "checks (isolated from production DB)"
-ruff check api tests build_static.py
-ruff format --check api tests build_static.py
-env -u DB_PATH -u BACKUP_DIR -u NOTIFY_PROVIDER -u NOTIFY_WEBHOOK -u NOTIFY_FILE \
-    -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u ALERT_WEBHOOK -u AI_API_KEY \
-    -u SECRET_KEY -u APP_ENV -u STATIC_DIR \
-    -u SMS_PROVIDER -u SMS_API_KEY -u SMS_WEBHOOK -u SMS_IR_ALLOWED_KINDS \
-    python3 -m pytest -q
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+HEAD_SHORT="$(git rev-parse --short "$HEAD_SHA")"
+PRE_REL="pre-rc2-live-${STAMP}-${HEAD_SHORT}"
+PRE_RELDIR="releases/${PRE_REL}"
+REL="${STAMP}-$(git rev-parse --short "$REQUIRED_SHA")"
+RELDIR="releases/$REL"
+STAGE="data/.pin-stage-${REL}"
+PRESERVE="data/local-preserve-${REL}"
+SAFE_ROLLBACK_TARGET="$PRE_REL"
+SAFE_ROLLBACK_SCHEMA="$EXPECTED_MIG_COUNT"
+LIVE_INSTALL_STARTED=0
 
-log "build static"
-python3 work/build_pages.py >/dev/null
-python3 build_static.py
+cleanup_stage() {
+  if [[ -d "$STAGE" ]]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup_stage EXIT
 
+rollback_code_hint() {
+  echo "   code rollback (schema ${SAFE_ROLLBACK_SCHEMA} only; no automatic DB restore):" >&2
+  echo "     ENVNAME=production EXPECTED_SCHEMA=${SAFE_ROLLBACK_SCHEMA} FORBID_GIT_SHA= \\" >&2
+  echo "     APP_REPO=${APP_REPO} GUARDS_PY=${GUARDS_PY} REQUIRE_BUNDLE_GUARDS=1 \\" >&2
+  echo "       bash ${ROLLBACK_SH} ${SAFE_ROLLBACK_TARGET}" >&2
+  echo "     # never use ${APP_REPO}/ops/rollback.sh (may be APP_SHA/RC-1 tooling)" >&2
+}
+
+run_bundle_rollback() {
+  local target="$1"
+  # Always the extracted SCRIPT_SOURCE_SHA rollback + guards — never APP_REPO/ops/*.
+  ENVNAME=production \
+  EXPECTED_SCHEMA="$SAFE_ROLLBACK_SCHEMA" \
+  FORBID_GIT_SHA= \
+  APP_REPO="$APP_REPO" \
+  GUARDS_PY="$GUARDS_PY" \
+  REQUIRE_BUNDLE_GUARDS=1 \
+    bash "$ROLLBACK_SH" "$target"
+}
+
+rollback_after_install_failure() {
+  local reason="$1"
+  echo "✘ ${reason}" >&2
+  if [[ "$LIVE_INSTALL_STARTED" != "1" ]]; then
+    rollback_code_hint
+    die "${reason} (live install not started; no code rollback needed)"
+  fi
+  log "attempting code-only rollback via pin bundle to ${SAFE_ROLLBACK_TARGET}"
+  # Pre-live snapshot may carry a non-APP_SHA HEAD; do not apply RC-1 forbid here.
+  local rb_rc=0
+  if run_bundle_rollback "$SAFE_ROLLBACK_TARGET"; then
+    die "${reason}; rolled back code to ${SAFE_ROLLBACK_TARGET} (DB not restored)"
+  else
+    rb_rc=$?
+    echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} failed (exit=${rb_rc})" >&2
+    rollback_code_hint
+    die "${reason}; automatic rollback failed (exit=${rb_rc})"
+  fi
+}
+
+# --- 2) Live pre-RC2 rollback snapshot (copy only; live paths unchanged) ---
+log "snapshot live install paths → ${PRE_RELDIR} (SCHEMA_MIGRATIONS=${EXPECTED_MIG_COUNT}; no live mutate)"
+[[ ! -e "$PRE_RELDIR" ]] || die "pre-snapshot path already exists: $PRE_RELDIR"
+mkdir -p "$PRE_RELDIR"
+for d in "${INSTALL_DIRS[@]}"; do
+  [[ -d "$d" ]] || die "live missing required install dir before snapshot: $d"
+  rsync -a "${RSYNC_EXCLUDES[@]}" "$d" "$PRE_RELDIR"/ || die "failed copying live $d into pre-snapshot"
+done
+for f in "${INSTALL_FILES[@]}"; do
+  [[ -f "$f" ]] || die "live missing required install file before snapshot: $f"
+  rsync -a "$f" "$PRE_RELDIR"/ || die "failed copying live $f into pre-snapshot"
+done
+python3 "$GUARDS_PY" write-live-pre-snapshot-markers "$PRE_RELDIR" \
+  --git-sha "$HEAD_SHA" \
+  --script-source-sha "$SCRIPT_SOURCE_SHA" \
+  --schema-migrations "$EXPECTED_MIG_COUNT" \
+  --dirty-count "$DIRTY_COUNT" \
+  --dirty-status "$DIRTY_STATUS" \
+  || die "failed writing pre-snapshot markers"
+# Persist a short dirty summary (paths only; no file contents / secrets).
+{
+  echo "head_sha=${HEAD_SHA}"
+  echo "dirty_count=${DIRTY_COUNT}"
+  echo "dirty_status=${DIRTY_STATUS}"
+  if [[ "$DIRTY_COUNT" != "0" ]]; then
+    printf '%s\n' "$DIRTY_PORCELAIN"
+  fi
+} > "$PRE_RELDIR/DIRTY_STATUS.txt"
+python3 "$GUARDS_PY" verify-release "$PRE_RELDIR" \
+  || die "pre-snapshot incomplete"
+python3 "$GUARDS_PY" assert-live-pre-snapshot "$PRE_RELDIR" \
+  --expected-schema "$EXPECTED_MIG_COUNT" \
+  || die "pre-snapshot failed schema-22 validation"
+# Eligible for rollback.sh (schema marker only; forbid SHA disabled at rollback time).
+python3 "$GUARDS_PY" assert-rollback-release "$PRE_RELDIR" \
+  --expected-schema "$EXPECTED_MIG_COUNT" \
+  --forbid-git-sha "" \
+  || die "pre-snapshot not rollback-eligible"
+echo "   initial_rollback_target=${PRE_REL}"
+echo "   initial_rollback_git_sha=${HEAD_SHA}"
+echo "   initial_rollback_dirty=${DIRTY_STATUS} count=${DIRTY_COUNT}"
+
+# --- 3) Stage APP_SHA (full tree for in-stage ruff/pytest) ---
+log "stage APP_SHA payload into ${STAGE} (git archive; no checkout)"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+git -C "$APP_REPO" archive "$REQUIRED_SHA" | tar -x -C "$STAGE" \
+  || die "git archive of $REQUIRED_SHA failed"
+
+log "build static inside stage"
+(
+  cd "$STAGE"
+  python3 work/build_pages.py >/dev/null
+  python3 build_static.py
+) || die "staged static build failed — live untouched"
+
+[[ -f "$STAGE/$MIG_0018" && -f "$STAGE/$MIG_0019" && -f "$STAGE/$MIG_0020" \
+   && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" ]] \
+  || die "pinned migration files missing from staged APP_SHA tree"
+[[ ! -f "$STAGE/migrations/0023_appointment_documents.sql" ]] \
+  || die "RC-2 pin refuses APP tree that contains migration 0023"
+[[ "$(sha_file "$STAGE/$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
+[[ "$(sha_file "$STAGE/$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
+[[ "$(sha_file "$STAGE/$MIG_0020")" == "$CHECKSUM_0020" ]] || die "checksum mismatch: $MIG_0020"
+[[ "$(sha_file "$STAGE/$MIG_0021")" == "$CHECKSUM_0021" ]] || die "checksum mismatch: $MIG_0021"
+[[ "$(sha_file "$STAGE/$MIG_0022")" == "$CHECKSUM_0022" ]] || die "checksum mismatch: $MIG_0022"
+[[ -d "$STAGE/public" && -n "$(ls -A "$STAGE/public" 2>/dev/null || true)" ]] \
+  || die "staged public/ missing or empty after build"
+
+printf '%s\n' "$REQUIRED_SHA" > "$STAGE/GIT_SHA"
+printf '%s\n' "$SCRIPT_SOURCE_SHA" > "$STAGE/SCRIPT_SOURCE_SHA"
+printf '%s\n' "$EXPECTED_MIG_COUNT" > "$STAGE/SCHEMA_MIGRATIONS"
+
+# --- 4) ruff + pytest in stage ONLY (before live replace) ---
+log "stage checks: ruff + pytest (live paths not replaced yet)"
+(
+  cd "$STAGE"
+  ruff check api tests build_static.py
+  ruff format --check api tests build_static.py
+  env -u DB_PATH -u BACKUP_DIR -u NOTIFY_PROVIDER -u NOTIFY_WEBHOOK -u NOTIFY_FILE \
+      -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u ALERT_WEBHOOK -u AI_API_KEY \
+      -u SECRET_KEY -u APP_ENV -u STATIC_DIR \
+      -u SMS_PROVIDER -u SMS_API_KEY -u SMS_WEBHOOK -u SMS_IR_ALLOWED_KINDS \
+      python3 -m pytest -q
+) || die "stage ruff/pytest failed — aborting before live install"
+
+# --- 5) Immutable RC-2 release snapshot from stage ---
+log "snapshot immutable RC-2 release $REL"
+mkdir -p "$RELDIR"
+rsync -a "${RSYNC_EXCLUDES[@]}" \
+  "$STAGE/api" "$STAGE/migrations" "$STAGE/public" \
+  "$STAGE/build_static.py" \
+  "$STAGE/GIT_SHA" "$STAGE/SCRIPT_SOURCE_SHA" "$STAGE/SCHEMA_MIGRATIONS" \
+  "$RELDIR"/ \
+  || die "release copy failed — aborting before live install"
+python3 "$GUARDS_PY" verify-release "$RELDIR" \
+  || die "release snapshot incomplete — aborting before live install"
+python3 "$GUARDS_PY" assert-rollback-release "$RELDIR" \
+  --expected-schema "$EXPECTED_MIG_COUNT" \
+  --forbid-git-sha "$RC1_FORBIDDEN_SHA" \
+  || die "release failed schema-22 rollback eligibility check"
+
+# --- 6) Preserve live + explicit extras, then install ---
+log "preserve live install paths → ${PRESERVE}"
+mkdir -p "$PRESERVE/install" "$PRESERVE/unknown-extras"
+for d in "${INSTALL_DIRS[@]}"; do
+  if [[ -e "$d" ]]; then
+    rsync -a "$d" "$PRESERVE/install"/ || die "failed preserving live $d"
+  fi
+done
+for f in "${INSTALL_FILES[@]}"; do
+  if [[ -e "$f" ]]; then
+    rsync -a "$f" "$PRESERVE/install"/ || die "failed preserving live $f"
+  fi
+done
+
+log "detect non-noise live files absent from stage (will not silent-delete)"
+mapfile -t LIVE_EXTRAS < <(
+  python3 "$GUARDS_PY" list-unexpected-live-files "$APP_REPO" "$STAGE" \
+    | sed '/^unexpected_count=/d'
+)
+if ((${#LIVE_EXTRAS[@]})); then
+  echo "   unexpected_live_files=${#LIVE_EXTRAS[@]} (copying to ${PRESERVE}/unknown-extras/)"
+  for rel in "${LIVE_EXTRAS[@]}"; do
+    [[ -n "$rel" ]] || continue
+    echo "   - $rel"
+    mkdir -p "$PRESERVE/unknown-extras/$(dirname "$rel")"
+    rsync -a "$rel" "$PRESERVE/unknown-extras/$rel" \
+      || die "failed preserving unexpected live file $rel"
+  done
+else
+  echo "   unexpected_live_files=0"
+fi
+
+log "install staged release into live WorkingDirectory"
+LIVE_INSTALL_STARTED=1
+for d in "${INSTALL_DIRS[@]}"; do
+  # --delete only after unexpected real files were copied to preserve/unknown-extras.
+  # Noise (__pycache__ etc.) is excluded from delete/compare.
+  rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$STAGE/$d/" "$d/" \
+    || rollback_after_install_failure "live install failed for $d"
+done
+for f in "${INSTALL_FILES[@]}"; do
+  rsync -a "$STAGE/$f" "$f" \
+    || rollback_after_install_failure "live install failed for $f"
+done
+
+python3 "$GUARDS_PY" verify-live-install "$APP_REPO" "$RELDIR" \
+  || rollback_after_install_failure "live tree does not match release snapshot"
+echo "$REL" > CURRENT_RELEASE \
+  || rollback_after_install_failure "cannot write CURRENT_RELEASE"
+echo "   installed_release=${REL}"
+echo "   initial_rollback_target=${SAFE_ROLLBACK_TARGET}"
+echo "   preserved_paths=${PRESERVE}"
+
+# --- 7) migrate (post-install) then restart ---
 log "migrate only ${ALLOWED_MIG_VERSIONS}"
-# .env.production may still list go-live values (e.g. NOTIFY_PROVIDER=telegram).
-# api.config.Settings reads os.environ at import and rejects telegram in production.
-# Override ONLY this migrate child process — never rewrite .env.production or the
-# systemd unit (SMS/Reminder stay webhook/0 for the running service).
-env \
+if ! env \
   NOTIFY_PROVIDER=webhook \
   SMS_PROVIDER=webhook \
   REMINDER_BACKGROUND=0 \
-  python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"
+  python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"; then
+  rollback_after_install_failure "migrate failed"
+fi
 POST_MIG="$(count_sql "$DB_PATH" schema_migrations)"
-[[ "$POST_MIG" == "$EXPECTED_MIG_COUNT" ]] || die \
-  "schema_migrations after migrate is ${POST_MIG}, expected ${EXPECTED_MIG_COUNT}"
+if [[ "$POST_MIG" != "$EXPECTED_MIG_COUNT" ]]; then
+  rollback_after_install_failure \
+    "schema_migrations after migrate is ${POST_MIG}, expected ${EXPECTED_MIG_COUNT}"
+fi
 
 POST_PATIENTS="$(count_sql "$DB_PATH" patients)"
 POST_APPTS="$(count_sql "$DB_PATH" appointments)"
-POST_SESSIONS="$(count_sql "$DB_PATH" sessions)"
-[[ "$POST_PATIENTS" == "$PRE_PATIENTS" ]] || die "patients count changed"
-[[ "$POST_APPTS" == "$PRE_APPTS" ]] || die "appointments count changed"
-[[ "$POST_SESSIONS" == "$PRE_SESSIONS" ]] || die "sessions count changed"
-
-REL="$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short HEAD)"
-RELDIR="releases/$REL"
-log "snapshot release $REL"
-mkdir -p "$RELDIR"
-# Fail closed on copy errors; never prune older releases in this pin path.
-cp -a api migrations public build_static.py "$RELDIR"/ \
-  || die "release copy failed — aborting before restart"
-git rev-parse HEAD > "$RELDIR/GIT_SHA" || die "cannot write release GIT_SHA"
-printf '%s\n' "$SCRIPT_SOURCE_SHA" > "$RELDIR/SCRIPT_SOURCE_SHA" \
-  || die "cannot write release SCRIPT_SOURCE_SHA"
-python3 "$GUARDS_PY" verify-release "$RELDIR" \
-  || die "release snapshot incomplete — aborting before restart"
-echo "$REL" > CURRENT_RELEASE || die "cannot write CURRENT_RELEASE"
+POST_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
+[[ "$POST_PATIENTS" == "$PRE_PATIENTS" ]] \
+  || rollback_after_install_failure "patients count changed"
+[[ "$POST_APPTS" == "$PRE_APPTS" ]] \
+  || rollback_after_install_failure "appointments count changed"
+[[ "$POST_TREATMENT_SESSIONS" == "$PRE_TREATMENT_SESSIONS" ]] \
+  || rollback_after_install_failure "treatment_sessions count changed"
 
 log "restart via systemd (does not alter SMS/Reminder unit settings)"
-sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
+if ! sudo systemctl restart "$UNIT_NAME"; then
+  rollback_after_install_failure "systemctl restart $UNIT_NAME failed"
+fi
 
 sleep 2
 PORT="${PORT:-8080}"
-READY="$(curl -fsS "http://127.0.0.1:${PORT}/api/readyz")" || die "readyz failed — run: ENVNAME=production ops/rollback.sh (DB restore needs separate approval)"
-echo "$READY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; m=d.get("db",{}).get("migrations"); assert m==19, m'
-curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null || die "healthz failed"
+health_ok=1
+READY="$(curl -fsS "http://127.0.0.1:${PORT}/api/readyz")" || health_ok=0
+if [[ "$health_ok" -eq 1 ]]; then
+  echo "$READY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; m=d.get("db",{}).get("migrations"); assert m==22, m' \
+    || health_ok=0
+fi
+curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null || health_ok=0
 curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT}/booking" | grep -qx 200 \
-  || die "booking page not 200"
+  || health_ok=0
 
-echo "✔ pinned production deploy ok"
+if [[ "$health_ok" -ne 1 ]]; then
+  rollback_after_install_failure "readyz/healthz/booking failed after restart"
+fi
+
+cleanup_stage
+trap - EXIT
+
+echo "✔ pinned production deploy ok (RC-2)"
 echo "   recorded_head=${HEAD_SHA}"
+echo "   recorded_dirty_status=${DIRTY_STATUS}"
 echo "   recorded_service_state=${SERVICE_STATE}"
 echo "   app_sha=${REQUIRED_SHA}"
 echo "   script_sha=${SCRIPT_SOURCE_SHA}"
 echo "   schema_migrations=${POST_MIG}"
 echo "   backup=${BACKUP}"
 echo "   release=${REL}"
-echo "   note: SMS_PROVIDER/NOTIFY remain webhook; REMINDER_BACKGROUND=0 (proven from unit+EnvironmentFile)"
+echo "   initial_rollback_target=${SAFE_ROLLBACK_TARGET}"
+echo "   preserve=${PRESERVE}"
+echo "   installed_paths=api/,migrations/,public/,build_static.py"
+echo "   stage_tests=ruff+pytest (before live install)"
+echo "   post_install_checks=migrate counts + systemctl restart + readyz/healthz/booking"
+echo "   note: SMS_PROVIDER/NOTIFY remain webhook; REMINDER_BACKGROUND=0"
+echo "   note: code rollback target is schema-${EXPECTED_MIG_COUNT} snapshot ${SAFE_ROLLBACK_TARGET}"

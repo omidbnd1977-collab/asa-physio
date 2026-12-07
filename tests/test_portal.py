@@ -2575,14 +2575,35 @@ def closure_future_day() -> str:
     return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
 
 
-def test_weekly_friday_is_closed_by_default_and_owner_can_reopen(owner_client, patient):
+def next_friday() -> str:
+    """Next Friday in the booking horizon (never 'today', so lead-time rules stay irrelevant)."""
     from api.jalali import now_tehran
 
     today = now_tehran().date()
     days_ahead = (4 - today.weekday()) % 7
     if days_ahead == 0:
         days_ahead = 7
-    date = (today + dt.timedelta(days=days_ahead)).isoformat()
+    return (today + dt.timedelta(days=days_ahead)).isoformat()
+
+
+def next_open_weekday(*, exclude: str | None = None) -> str:
+    """First non-Friday day ahead that can hold a seed appointment for move tests."""
+    from api.jalali import now_tehran
+
+    today = now_tehran().date()
+    for i in range(1, 30):
+        day = today + dt.timedelta(days=i)
+        iso = day.isoformat()
+        if day.weekday() == 4:
+            continue
+        if exclude is not None and iso == exclude:
+            continue
+        return iso
+    raise AssertionError("no open weekday left in the booking horizon")
+
+
+def test_weekly_friday_is_closed_by_default_and_owner_can_reopen(owner_client, patient):
+    date = next_friday()
 
     grid = owner_client.get(f"/api/portal/slots?date={date}")
     assert grid.status_code == 200, grid.text
@@ -2605,6 +2626,98 @@ def test_weekly_friday_is_closed_by_default_and_owner_can_reopen(owner_client, p
     grid = owner_client.get(f"/api/portal/slots?date={date}")
     assert grid.status_code == 200
     assert grid.json()["closed"] is False
+
+
+def test_patient_can_book_after_owner_reopens_weekly_friday(owner_client, patient):
+    friday = next_friday()
+    slot_time = "16:00"
+
+    grid = owner_client.get(f"/api/portal/slots?date={friday}")
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["closed"] is True
+    assert grid.json()["closed_reason"] == "تعطیلی هفتگی"
+
+    blocked = owner_client.post(
+        "/api/portal/appointments",
+        json={"slot_date": friday, "slot_time": slot_time},
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "day_closed"
+
+    reopened = owner_client.delete(f"/api/admin/closed-days/{friday}")
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["reopened"] is True
+
+    grid = owner_client.get(f"/api/portal/slots?date={friday}")
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["closed"] is False
+    open_slot = next(s for s in grid.json()["slots"] if s["time"] == slot_time)
+    assert open_slot["disabled"] is False
+    assert open_slot["free"] > 0
+
+    booking = owner_client.post(
+        "/api/portal/appointments",
+        json={"slot_date": friday, "slot_time": slot_time},
+    )
+    assert booking.status_code == 201, booking.text
+    body = booking.json()
+    assert body["ok"] is True
+    assert body["code"]
+    assert body["cabin"] >= 1
+    assert slot_time in body["when"]
+
+    items = owner_client.get("/api/admin/appointments").json()["items"]
+    booked = next(item for item in items if item["public_id"] == body["code"])
+    assert booked["slot_date"] == friday
+    assert booked["slot_time"] == slot_time
+    assert booked["status"] == "booked"
+
+
+def test_staff_can_move_appointment_onto_reopened_friday(owner_client, patient):
+    friday = next_friday()
+    source_day = next_open_weekday(exclude=friday)
+    source_time = "16:00"
+    dest_time = "20:30"
+
+    closed = owner_client.get(f"/api/portal/slots?date={friday}")
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["closed"] is True
+    assert closed.json()["closed_reason"] == "تعطیلی هفتگی"
+
+    reopened = owner_client.delete(f"/api/admin/closed-days/{friday}")
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["reopened"] is True
+
+    dest_grid = owner_client.get(f"/api/portal/slots?date={friday}")
+    assert dest_grid.status_code == 200, dest_grid.text
+    assert dest_grid.json()["closed"] is False
+    dest_slot = next(s for s in dest_grid.json()["slots"] if s["time"] == dest_time)
+    assert dest_slot["disabled"] is False
+    assert dest_slot["free"] > 0
+
+    book = owner_client.post(
+        "/api/portal/appointments",
+        json={"slot_date": source_day, "slot_time": source_time},
+    )
+    assert book.status_code == 201, book.text
+    code = book.json()["code"]
+
+    moved = owner_client.patch(
+        f"/api/admin/appointments/{code}/move",
+        json={"slot_date": friday, "slot_time": dest_time},
+    )
+    assert moved.status_code == 200, moved.text
+    body = moved.json()
+    assert body["ok"] is True
+    assert body["code"]
+    assert body["code"] != code
+
+    items = owner_client.get("/api/admin/appointments").json()["items"]
+    new_row = next(item for item in items if item["public_id"] == body["code"])
+    assert new_row["slot_date"] == friday
+    assert new_row["slot_time"] == dest_time
+    assert new_row["status"] == "booked"
+    assert not any(item["public_id"] == code and item["status"] == "booked" for item in items)
 
 
 def test_closed_day_disables_patient_slots_and_can_be_reopened(owner_client, patient):

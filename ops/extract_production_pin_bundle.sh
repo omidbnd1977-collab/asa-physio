@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Extract Production pin deploy tooling from SCRIPT_SHA without changing HEAD.
 #
-# Separation of concerns:
-# - Application tree will run at APP_SHA (39bfa4d3…)
-# - Deploy script bytes come only from SCRIPT_SHA (deploy-fix commit, e.g. f702119… or later)
+# Separation of concerns (RC-2):
+# - Application tree will run at APP_SHA (7db56b68… — migrations through 0022, no 0023)
+# - Deploy/rollback/guards bytes come only from SCRIPT_SHA (RC-2 tooling; descendant of APP_SHA)
 #
 # Does NOT: checkout, reset, migrate, restart, or touch the database.
 #
@@ -18,10 +18,11 @@
 #     APP_REPO=... PIN_BUNDLE_DIR=... SCRIPT_SHA=... bash
 set -euo pipefail
 
-APP_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+APP_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 SCRIPT_PATH="ops/deploy_production_pin.sh"
 EXTRACT_PATH="ops/extract_production_pin_bundle.sh"
 GUARDS_PATH="ops/production_pin_guards.py"
+ROLLBACK_PATH="ops/rollback.sh"
 
 die() { echo "✘ $*" >&2; exit 1; }
 log() { echo "▸ $*"; }
@@ -50,13 +51,14 @@ git -C "$APP_REPO" cat-file -t "$SCRIPT_SHA" >/dev/null 2>&1 \
   || die "missing SCRIPT_SHA object $SCRIPT_SHA — fetch the deploy-fix commit"
 git -C "$APP_REPO" merge-base --is-ancestor "$APP_SHA" "$SCRIPT_SHA" \
   || die "SCRIPT_SHA must be a descendant of APP_SHA ($APP_SHA)"
-git -C "$APP_REPO" cat-file -e "${SCRIPT_SHA}:${SCRIPT_PATH}" \
-  || die "$SCRIPT_PATH not present in $SCRIPT_SHA"
-git -C "$APP_REPO" cat-file -e "${SCRIPT_SHA}:${GUARDS_PATH}" \
-  || die "$GUARDS_PATH not present in $SCRIPT_SHA"
+for rel in "$SCRIPT_PATH" "$GUARDS_PATH" "$ROLLBACK_PATH"; do
+  git -C "$APP_REPO" cat-file -e "${SCRIPT_SHA}:${rel}" \
+    || die "$rel not present in $SCRIPT_SHA"
+done
 
 OUT_DEPLOY="$BUNDLE_ABS/deploy_production_pin.sh"
 OUT_GUARDS="$BUNDLE_ABS/production_pin_guards.py"
+OUT_ROLLBACK="$BUNDLE_ABS/rollback.sh"
 OUT_MANIFEST="$BUNDLE_ABS/MANIFEST.txt"
 
 extract_blob_to() {
@@ -74,6 +76,8 @@ BEFORE_HEAD="$(git -C "$APP_REPO" rev-parse HEAD)"
 deploy_blob="$(extract_blob_to "$SCRIPT_PATH" "$OUT_DEPLOY")"
 chmod +x "$OUT_DEPLOY"
 guards_blob="$(extract_blob_to "$GUARDS_PATH" "$OUT_GUARDS")"
+rollback_blob="$(extract_blob_to "$ROLLBACK_PATH" "$OUT_ROLLBACK")"
+chmod +x "$OUT_ROLLBACK"
 
 if git -C "$APP_REPO" cat-file -e "${SCRIPT_SHA}:${EXTRACT_PATH}" 2>/dev/null; then
   OUT_EXTRACT="$BUNDLE_ABS/extract_production_pin_bundle.sh"
@@ -89,6 +93,7 @@ AFTER_HEAD="$(git -C "$APP_REPO" rev-parse HEAD)"
   echo "SCRIPT_SHA=$SCRIPT_SHA"
   echo "DEPLOY_BLOB=$deploy_blob"
   echo "GUARDS_BLOB=$guards_blob"
+  echo "ROLLBACK_BLOB=$rollback_blob"
   echo "APP_REPO=$APP_ABS"
   echo "PIN_BUNDLE_DIR=$BUNDLE_ABS"
   echo "EXTRACTED_AT_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -97,7 +102,10 @@ AFTER_HEAD="$(git -C "$APP_REPO" rev-parse HEAD)"
 echo "✔ pin bundle ready (git HEAD unchanged: $AFTER_HEAD)"
 echo "   deploy=$OUT_DEPLOY"
 echo "   guards=$OUT_GUARDS"
-echo "   next:"
-echo "     git -C \"$APP_ABS\" checkout --detach $APP_SHA"
+echo "   rollback=$OUT_ROLLBACK"
+echo "   next (no git checkout/reset/clean/pull on Production):"
 echo "     CONFIRM_PRODUCTION=YES APP_REPO=\"$APP_ABS\" SCRIPT_SOURCE_SHA=$SCRIPT_SHA \\"
 echo "       bash \"$OUT_DEPLOY\""
+echo "     # deploy stages APP_SHA via git archive, preserves live install paths,"
+echo "     # installs into WorkingDirectory, then systemctl restart asa-physio"
+echo "     # automatic/manual rollback uses $OUT_ROLLBACK + $OUT_GUARDS (never APP_REPO/ops)"
