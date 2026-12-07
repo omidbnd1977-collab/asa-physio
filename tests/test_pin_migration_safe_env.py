@@ -283,6 +283,9 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "REMINDER_BACKGROUND=0 \\" in text
     assert "Child-only overlays" in text
     assert "parent unchanged" in text
+    assert "SMS_PROVIDER/NOTIFY remain webhook" not in text
+    assert "live SMS/notify/reminder unchanged" in text
+    assert "migrate child only used webhook/webhook/0 overlays" in text
     assert 'python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"' in text
     # Must not rewrite secrets file (no in-place edit of .env.production around migrate)
     migrate_section = text[text.index("migrate only") :]

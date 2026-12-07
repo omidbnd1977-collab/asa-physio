@@ -339,6 +339,13 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "live-service SMS/notify/reminder policy" in text
     assert "Child-only overlays" in text
     assert "parent unchanged" in text
+    # Final summary must not claim live service stays on migrate-child overlays.
+    assert "SMS_PROVIDER/NOTIFY remain webhook" not in text
+    assert "live SMS/notify/reminder unchanged" in text
+    assert "SMS_PROVIDER=smsir" in text
+    assert "REMINDER_BACKGROUND=1" in text
+    assert "NOTIFY_PROVIDER=proven live" in text
+    assert "migrate child only used webhook/webhook/0 overlays" in text
     # Migrate child still forced to safe overlays.
     assert "NOTIFY_PROVIDER=webhook" in text
     assert "SMS_PROVIDER=webhook" in text
