@@ -37,6 +37,9 @@ INSTALL_DIRS = RELEASE_REQUIRED_DIRS
 INSTALL_FILES = ("build_static.py",)
 DEFAULT_EXPECTED_SCHEMA = 22
 RC1_FORBIDDEN_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+# Byte-identical install compares ignore these; rsync install also excludes them.
+INSTALL_NOISE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+INSTALL_NOISE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd"})
 
 BACKUP_BUNDLE_PREFIX = "asa-"
 BACKUP_OK_MARKER = "OK"
@@ -250,7 +253,17 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def iter_install_files(root: Path) -> list[Path]:
+def is_install_noise(rel: Path) -> bool:
+    """Return True for Python caches/temp artifacts that must not fail verify/rollback."""
+    if any(part in INSTALL_NOISE_DIR_NAMES for part in rel.parts):
+        return True
+    name = rel.name
+    if name.endswith("~") or name.startswith(".#") or name.endswith(".tmp"):
+        return True
+    return rel.suffix.lower() in INSTALL_NOISE_SUFFIXES
+
+
+def iter_install_files(root: Path, *, include_noise: bool = False) -> list[Path]:
     """Relative file paths under the install payload (deterministic order)."""
     out: list[Path] = []
     for name in INSTALL_DIRS:
@@ -258,8 +271,12 @@ def iter_install_files(root: Path) -> list[Path]:
         if not base.is_dir():
             raise FileNotFoundError(f"missing install dir: {base}")
         for path in sorted(base.rglob("*")):
-            if path.is_file():
-                out.append(path.relative_to(root))
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if not include_noise and is_install_noise(rel):
+                continue
+            out.append(rel)
     for name in INSTALL_FILES:
         path = root / name
         if not path.is_file():
@@ -268,8 +285,26 @@ def iter_install_files(root: Path) -> list[Path]:
     return out
 
 
+def list_unexpected_live_files(live_root: Path, release_root: Path) -> list[str]:
+    """Non-noise live install files that are not part of the release payload."""
+    live_root = live_root.resolve()
+    release_root = release_root.resolve()
+    rel_set = {p.as_posix() for p in iter_install_files(release_root)}
+    extras: list[str] = []
+    for rel in iter_install_files(live_root):
+        key = rel.as_posix()
+        if key not in rel_set:
+            extras.append(key)
+    return extras
+
+
 def verify_live_matches_release(live_root: Path, reldir: Path) -> int:
-    """Require live install paths to match the release snapshot byte-for-byte."""
+    """Require live install paths to match the release snapshot byte-for-byte.
+
+    ``__pycache__`` / ``*.pyc`` and similar noise may exist only on live and are ignored.
+    Real unexpected files (non-noise extras) fail closed — callers must preserve them
+    explicitly before an ``rsync --delete`` install; they are never deleted silently.
+    """
     verify_release_snapshot(reldir)
     live_root = live_root.resolve()
     reldir = reldir.resolve()
@@ -293,6 +328,62 @@ def verify_live_matches_release(live_root: Path, reldir: Path) -> int:
     if mismatched:
         raise RuntimeError(f"live files differ from release: {mismatched}")
     return len(expected)
+
+
+def write_live_pre_snapshot_markers(
+    reldir: Path,
+    *,
+    git_sha: str,
+    script_source_sha: str,
+    schema_migrations: int,
+    dirty_count: int,
+    dirty_status: str,
+) -> None:
+    """Write validation markers for a live pre-RC2 rollback snapshot (no live mutate)."""
+    if not git_sha.strip():
+        raise ValueError("git_sha required")
+    if schema_migrations < 1:
+        raise ValueError("schema_migrations must be positive")
+    reldir.mkdir(parents=True, exist_ok=True)
+    (reldir / "GIT_SHA").write_text(git_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "SCRIPT_SOURCE_SHA").write_text(script_source_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "SCHEMA_MIGRATIONS").write_text(f"{schema_migrations}\n", encoding="utf-8")
+    (reldir / "HEAD_SHA").write_text(git_sha.strip() + "\n", encoding="utf-8")
+    (reldir / "DIRTY_COUNT").write_text(f"{dirty_count}\n", encoding="utf-8")
+    (reldir / "DIRTY_STATUS").write_text(dirty_status.rstrip() + "\n", encoding="utf-8")
+    (reldir / "SOURCE").write_text("live-pre-rc2\n", encoding="utf-8")
+    (reldir / "INITIAL_ROLLBACK_TARGET").write_text("1\n", encoding="utf-8")
+
+
+def assert_live_pre_snapshot(
+    reldir: Path,
+    *,
+    expected_schema: int = DEFAULT_EXPECTED_SCHEMA,
+) -> dict[str, str | int]:
+    """Validate a live pre-install snapshot usable as schema-compatible rollback."""
+    verify_release_snapshot(reldir)
+    schema = read_release_schema_migrations(reldir)
+    if schema != expected_schema:
+        raise RuntimeError(
+            f"pre-snapshot {reldir.name} SCHEMA_MIGRATIONS={schema} "
+            f"(required {expected_schema} for initial Production rollback)"
+        )
+    source = (
+        (reldir / "SOURCE").read_text(encoding="utf-8").strip()
+        if (reldir / "SOURCE").is_file()
+        else ""
+    )
+    if source != "live-pre-rc2":
+        raise RuntimeError(f"pre-snapshot {reldir.name} missing SOURCE=live-pre-rc2")
+    if not (reldir / "INITIAL_ROLLBACK_TARGET").is_file():
+        raise RuntimeError(f"pre-snapshot {reldir.name} missing INITIAL_ROLLBACK_TARGET")
+    git_sha = read_release_git_sha(reldir)
+    dirty = (
+        (reldir / "DIRTY_COUNT").read_text(encoding="utf-8").strip()
+        if (reldir / "DIRTY_COUNT").is_file()
+        else ""
+    )
+    return {"release": reldir.name, "schema": schema, "git_sha": git_sha, "dirty_count": dirty}
 
 
 def migrate_safe_environ(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -420,6 +511,39 @@ def _cmd_verify_live_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_list_unexpected_live_files(args: argparse.Namespace) -> int:
+    extras = list_unexpected_live_files(Path(args.live_root), Path(args.release_root))
+    for rel in extras:
+        print(rel)
+    print(f"unexpected_count={len(extras)}")
+    return 0
+
+
+def _cmd_write_live_pre_snapshot_markers(args: argparse.Namespace) -> int:
+    write_live_pre_snapshot_markers(
+        Path(args.reldir),
+        git_sha=args.git_sha,
+        script_source_sha=args.script_source_sha,
+        schema_migrations=args.schema_migrations,
+        dirty_count=args.dirty_count,
+        dirty_status=args.dirty_status,
+    )
+    print(f"pre_snapshot_markers_written={args.reldir}")
+    return 0
+
+
+def _cmd_assert_live_pre_snapshot(args: argparse.Namespace) -> int:
+    info = assert_live_pre_snapshot(
+        Path(args.reldir),
+        expected_schema=args.expected_schema,
+    )
+    print(f"pre_snapshot_ok={info['release']}")
+    print(f"schema={info['schema']}")
+    print(f"git_sha={info['git_sha']}")
+    print(f"dirty_count={info['dirty_count']}")
+    return 0
+
+
 def _cmd_select_backup(args: argparse.Namespace) -> int:
     bundle = select_latest_ok_backup_bundle(Path(args.backup_dir))
     print(bundle)
@@ -481,6 +605,42 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("live_root", help="Application WorkingDirectory (e.g. /opt/asa-physio)")
     p_live.add_argument("reldir", help="Path to releases/<id>")
     p_live.set_defaults(func=_cmd_verify_live_install)
+
+    p_ex = sub.add_parser(
+        "list-unexpected-live-files",
+        help="Print non-noise live install files absent from a release/stage tree",
+    )
+    p_ex.add_argument("live_root", help="Application WorkingDirectory")
+    p_ex.add_argument("release_root", help="Stage or releases/<id> directory")
+    p_ex.set_defaults(func=_cmd_list_unexpected_live_files)
+
+    p_pre = sub.add_parser(
+        "write-live-pre-snapshot-markers",
+        help="Write SCHEMA/HEAD/DIRTY markers for a live pre-RC2 rollback snapshot",
+    )
+    p_pre.add_argument("reldir", help="Destination releases/<id> directory")
+    p_pre.add_argument("--git-sha", required=True)
+    p_pre.add_argument("--script-source-sha", required=True)
+    p_pre.add_argument("--schema-migrations", type=int, required=True)
+    p_pre.add_argument("--dirty-count", type=int, required=True)
+    p_pre.add_argument(
+        "--dirty-status",
+        required=True,
+        help="Literal dirty|clean or short status summary (no secrets)",
+    )
+    p_pre.set_defaults(func=_cmd_write_live_pre_snapshot_markers)
+
+    p_pre_ok = sub.add_parser(
+        "assert-live-pre-snapshot",
+        help="Validate live pre-RC2 snapshot markers + SCHEMA_MIGRATIONS",
+    )
+    p_pre_ok.add_argument("reldir", help="Path to releases/<id>")
+    p_pre_ok.add_argument(
+        "--expected-schema",
+        type=int,
+        default=DEFAULT_EXPECTED_SCHEMA,
+    )
+    p_pre_ok.set_defaults(func=_cmd_assert_live_pre_snapshot)
 
     p_bak = sub.add_parser(
         "select-backup",

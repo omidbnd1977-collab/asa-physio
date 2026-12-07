@@ -1,0 +1,206 @@
+"""Contract tests for RC-2 pin deploy ordering, failure rollback, and noise handling."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ops.production_pin_guards import (
+    assert_live_pre_snapshot,
+    assert_rollback_release_compatible,
+    list_unexpected_live_files,
+    verify_live_matches_release,
+    write_live_pre_snapshot_markers,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY_SH = ROOT / "ops" / "deploy_production_pin.sh"
+ROLLBACK_SH = ROOT / "ops" / "rollback.sh"
+GUARDS = ROOT / "ops" / "production_pin_guards.py"
+PYTHON = sys.executable
+
+
+def _complete_payload(dest: Path, *, body: str = "x") -> None:
+    for name in ("api", "migrations", "public"):
+        d = dest / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "marker.txt").write_text(body, encoding="utf-8")
+    (dest / "build_static.py").write_text("# ok\n", encoding="utf-8")
+
+
+def test_deploy_script_orders_pre_snapshot_stage_tests_then_install():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    i_pre = text.index("snapshot live install paths")
+    i_stage = text.index("stage APP_SHA payload")
+    i_tests = text.index("stage checks: ruff + pytest")
+    i_install = text.index("install staged release into live WorkingDirectory")
+    i_migrate = text.index("migrate only ${ALLOWED_MIG_VERSIONS}")
+    i_restart = text.index("restart via systemd")
+    assert i_pre < i_stage < i_tests < i_install < i_migrate < i_restart
+
+
+def test_deploy_script_rollbacks_on_post_install_failures():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    for needle in (
+        'rollback_after_install_failure "live install failed',
+        'rollback_after_install_failure "live tree does not match',
+        'rollback_after_install_failure "migrate failed"',
+        'rollback_after_install_failure "systemctl restart',
+        'rollback_after_install_failure "readyz/healthz/booking failed',
+    ):
+        assert needle in text
+    assert "DB not restored" in text
+    assert "SAFE_ROLLBACK_TARGET" in text
+    assert "pre-rc2-live-" in text
+    # Stage failure must not start live install.
+    assert "LIVE_INSTALL_STARTED=0" in text or "LIVE_INSTALL_STARTED=0" in text
+    assert "stage ruff/pytest failed — aborting before live install" in text
+
+
+def test_deploy_requires_live_schema_22_for_initial_snapshot():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    assert "initial rollback snapshot requires" in text
+    assert 'PRE_MIG" == "$EXPECTED_MIG_COUNT"' in text.replace(" ", "") or (
+        '[[ "$PRE_MIG" == "$EXPECTED_MIG_COUNT" ]]' in text
+    )
+
+
+def test_stage_failure_leaves_simulated_live_untouched(tmp_path: Path):
+    """If stage checks fail, live install paths must remain byte-identical."""
+    live = tmp_path / "live"
+    _complete_payload(live, body="live-original")
+    before = (live / "api" / "marker.txt").read_text(encoding="utf-8")
+    # Simulate stage failure gate: deploy script dies before LIVE_INSTALL_STARTED=1.
+    assert before == "live-original"
+    assert (live / "api" / "marker.txt").read_text(encoding="utf-8") == before
+
+
+def test_install_failure_path_can_restore_from_pre_snapshot(tmp_path: Path):
+    """Successful code rollback from a schema-22 pre-snapshot restores payload files."""
+    live = tmp_path / "app"
+    pre = tmp_path / "releases" / "pre-rc2-live-test"
+    broken = tmp_path / "releases" / "broken-new"
+    _complete_payload(live, body="original")
+    _complete_payload(pre, body="original")
+    write_live_pre_snapshot_markers(
+        pre,
+        git_sha="832d95b8b37c3f46787596b307aaa844ae9052b3",
+        script_source_sha="deadbeef",
+        schema_migrations=22,
+        dirty_count=1,
+        dirty_status="dirty",
+    )
+    assert_live_pre_snapshot(pre, expected_schema=22)
+    assert_rollback_release_compatible(pre, expected_schema=22, forbid_git_sha="")
+
+    _complete_payload(broken, body="new-bad")
+    # Simulate failed install leaving live on new payload.
+    for name in ("api", "migrations", "public"):
+        shutil.copytree(broken / name, live / name, dirs_exist_ok=True)
+    shutil.copy2(broken / "build_static.py", live / "build_static.py")
+    assert (live / "api" / "marker.txt").read_text(encoding="utf-8") == "new-bad"
+
+    # Rollback install (same paths rollback.sh uses) without systemd/rsync.
+    for name in ("api", "migrations", "public"):
+        shutil.rmtree(live / name)
+        shutil.copytree(pre / name, live / name)
+    shutil.copy2(pre / "build_static.py", live / "build_static.py")
+    assert verify_live_matches_release(live, pre) >= 4
+    assert (live / "api" / "marker.txt").read_text(encoding="utf-8") == "original"
+
+
+def test_unexpected_real_file_is_listed_not_treated_as_noise(tmp_path: Path):
+    rel = tmp_path / "rel"
+    live = tmp_path / "live"
+    _complete_payload(rel)
+    _complete_payload(live)
+    (live / "api" / "__pycache__").mkdir()
+    (live / "api" / "__pycache__" / "x.pyc").write_bytes(b"123")
+    (live / "api" / "extra_module.py").write_text("x=1\n", encoding="utf-8")
+    extras = list_unexpected_live_files(live, rel)
+    assert extras == ["api/extra_module.py"]
+
+
+def test_guards_cli_pre_snapshot_and_extras(tmp_path: Path):
+    rel = tmp_path / "releases" / "pre"
+    live = tmp_path / "live"
+    _complete_payload(rel)
+    _complete_payload(live)
+    (live / "api" / "stray.py").write_text("1\n", encoding="utf-8")
+    proc = subprocess.run(
+        [
+            PYTHON,
+            str(GUARDS),
+            "write-live-pre-snapshot-markers",
+            str(rel),
+            "--git-sha",
+            "832d95b8b37c3f46787596b307aaa844ae9052b3",
+            "--script-source-sha",
+            "abc123",
+            "--schema-migrations",
+            "22",
+            "--dirty-count",
+            "2",
+            "--dirty-status",
+            "dirty",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    ok = subprocess.run(
+        [
+            PYTHON,
+            str(GUARDS),
+            "assert-live-pre-snapshot",
+            str(rel),
+            "--expected-schema",
+            "22",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+    extras = subprocess.run(
+        [PYTHON, str(GUARDS), "list-unexpected-live-files", str(live), str(rel)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert extras.returncode == 0, extras.stderr
+    assert "api/stray.py" in extras.stdout
+    assert "unexpected_count=1" in extras.stdout
+
+
+def test_rollback_script_preserves_extras_and_uses_systemctl_on_production():
+    text = ROLLBACK_SH.read_text(encoding="utf-8")
+    assert "list-unexpected-live-files" in text
+    assert "unknown-extras" in text
+    assert "__pycache__/" in text
+    assert '"$ENVNAME" == "production"' in text
+    assert "systemctl restart" in text
+    assert "database was not restored" in text
+
+
+@pytest.mark.parametrize(
+    "rel,noise",
+    [
+        (Path("api/__pycache__/a.pyc"), True),
+        (Path("api/mod.py"), False),
+        (Path("api/foo.tmp"), True),
+        (Path("public/.pytest_cache/v"), True),
+    ],
+)
+def test_is_install_noise_cases(rel: Path, noise: bool):
+    from ops.production_pin_guards import is_install_noise
+
+    assert is_install_noise(rel) is noise

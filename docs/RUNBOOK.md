@@ -17,7 +17,7 @@ make serve                        # اجرا روی PORT
 
 | کار | دستور |
 |---|---|
-| انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle (git archive → stage → install به `api/`/`migrations/`/`public/`/`build_static.py` → `systemctl restart`) — بدون checkout/reset؛ allowlist تا `0022` — جزئیات در `docs/ROLLBACK.md` |
+| انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle → pre-rc2-live snapshot (schema 22) → git archive/stage → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
 | بازگشت به نسخه‌ی قبل | `ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh` — فقط release با `SCHEMA_MIGRATIONS=22`؛ Production با systemctl؛ بازگشت به کد RC-1 بدون اثبات سازگاری امن نیست |

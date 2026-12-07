@@ -71,11 +71,29 @@ if [[ -e build_static.py ]]; then
   rsync -a build_static.py "$PRESERVE"/ || die "failed preserving build_static.py"
 fi
 
+RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --exclude '.pytest_cache/')
+
 log "install release $TARGET into live WorkingDirectory"
 echo "rolling back: ${CUR:-<none>} -> $TARGET"
-rsync -a --delete "$RELDIR/api/" api/ || die "rollback install failed: api"
-rsync -a --delete "$RELDIR/migrations/" migrations/ || die "rollback install failed: migrations"
-rsync -a --delete "$RELDIR/public/" public/ || die "rollback install failed: public"
+# Preserve non-noise extras that would be deleted, then rsync --delete (noise excluded).
+if [[ -f "$GUARDS_PY" ]]; then
+  mapfile -t RB_EXTRAS < <(
+    python3 "$GUARDS_PY" list-unexpected-live-files "$(pwd -P)" "$RELDIR" \
+      | sed '/^unexpected_count=/d'
+  )
+  if ((${#RB_EXTRAS[@]})); then
+    mkdir -p "$PRESERVE/unknown-extras"
+    echo "   preserving unexpected live files before rollback delete: ${#RB_EXTRAS[@]}"
+    for rel in "${RB_EXTRAS[@]}"; do
+      [[ -n "$rel" ]] || continue
+      mkdir -p "$PRESERVE/unknown-extras/$(dirname "$rel")"
+      rsync -a "$rel" "$PRESERVE/unknown-extras/$rel" || die "failed preserving $rel"
+    done
+  fi
+fi
+rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/" api/ || die "rollback install failed: api"
+rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/migrations/" migrations/ || die "rollback install failed: migrations"
+rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/public/" public/ || die "rollback install failed: public"
 rsync -a "$RELDIR/build_static.py" build_static.py || die "rollback install failed: build_static.py"
 
 python3 "$GUARDS_PY" verify-live-install "$(pwd -P)" "$RELDIR" \

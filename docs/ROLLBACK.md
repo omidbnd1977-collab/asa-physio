@@ -48,13 +48,17 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 
 `asa-physio.service` از `WorkingDirectory=/opt/asa-physio` و `uvicorn api.main:app` اجرا می‌شود. پین RC-2:
 
-1. payload را از `APP_SHA` با `git archive` در `data/.pin-stage-<id>/` می‌سازد (بدون `git checkout`).
-2. `public/` را داخل stage می‌سازد و checksum migrationهای `0018`…`0022` را ثابت می‌کند.
-3. snapshot را در `releases/<id>/` می‌نویسد (شامل `SCHEMA_MIGRATIONS=22`).
-4. مسیرهای زنده‌ای که جایگزین می‌شوند را در `data/local-preserve-<id>/` کپی می‌کند.
-5. فقط این‌ها را در مسیر اصلی نصب می‌کند: `api/`، `migrations/`، `public/`، `build_static.py`.
-6. `data/` (جز backup/preserve/stage)، `.env*`، backupها و سایر فایل‌های محلی بیرون از این چهار مورد را دست نمی‌زند؛ `git reset/clean/checkout/pull` اجرا نمی‌کند.
-7. پس از verify زنده، migrate allowlist، سپس **فقط** `systemctl restart asa-physio` و بررسی `readyz` / `healthz` / `/booking`.
+1. **Snapshot اولیه (قبل از هر جایگزینی):** از چهار مسیر زنده `api/`، `migrations/`، `public/`، `build_static.py` یک `releases/pre-rc2-live-<stamp>-<head>/` می‌سازد با `SCHEMA_MIGRATIONS=22`، `GIT_SHA`/`HEAD_SHA` واقعی، و `DIRTY_COUNT`/`DIRTY_STATUS` — بدون تغییر فایل زنده. این همان **initial rollback target** است (حتی اگر Release قدیمی `…-39bfa4d` فاقد marker باشد).
+2. payload را از `APP_SHA` با `git archive` در `data/.pin-stage-<id>/` می‌سازد (بدون `git checkout`).
+3. `public/` را داخل stage می‌سازد و checksum migrationهای `0018`…`0022` را ثابت می‌کند.
+4. **`ruff` + `pytest` فقط داخل stage** اجرا می‌شوند؛ تا موفقیت آن‌ها هیچ مسیر زنده‌ای جایگزین نمی‌شود. شکست stage → abort بدون نصب.
+5. snapshot RC-2 را در `releases/<id>/` می‌نویسد (`SCHEMA_MIGRATIONS=22`).
+6. مسیرهای زنده + فایل‌های واقعیِ خارج از payload را صریحاً در `data/local-preserve-<id>/` نگه می‌دارد (`__pycache__`/`*.pyc` در verify نادیده؛ فایل ناشناخته بی‌صدا حذف نمی‌شود).
+7. فقط این‌ها را در مسیر اصلی نصب می‌کند: `api/`، `migrations/`، `public/`، `build_static.py`.
+8. پس از `verify-live-install`: migrate allowlist → **فقط** `systemctl restart asa-physio` → `readyz` / `healthz` / `/booking`.
+9. شکست هر مرحلهٔ پس از شروع نصب → rollback کد به `pre-rc2-live-…` (بدون DB restore).
+
+`data/` (جز backup/preserve/stage)، `.env*`، backupها و سایر فایل‌های بیرون از چهار مسیر نصب دست‌نخورده می‌مانند؛ `git reset/clean/checkout/pull` اجرا نمی‌شود.
 
 اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل (اسکریپت +
 `production_pin_guards.py`) همان blobهای `SCRIPT_SOURCE_SHA` هستند. قبل از هر تغییر، SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود. ایمنی SMS از فایل unit +
