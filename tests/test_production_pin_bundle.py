@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Application pin: migrations through 0022, excludes appointment-documents 0023.
-APP_SHA = "832d95b8b37c3f46787596b307aaa844ae9052b3"
+APP_SHA = "7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
 EXTRACT_PATH = "ops/extract_production_pin_bundle.sh"

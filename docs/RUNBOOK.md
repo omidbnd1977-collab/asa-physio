@@ -17,7 +17,7 @@ make serve                        # اجرا روی PORT
 
 | کار | دستور |
 |---|---|
-| انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` بیرون از tree اپ → `checkout --detach 832d95b8…` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle — allowlist تا `0022`، هدف `schema_migrations=22` — جزئیات در `docs/ROLLBACK.md` |
+| انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle از `SCRIPT_SHA` بیرون از tree اپ → `checkout --detach 7db56b68…` → `CONFIRM_PRODUCTION=YES` + اسکریپت bundle — allowlist تا `0022`، هدف `schema_migrations=22` — جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
 | بازگشت به نسخه‌ی قبل | `make rollback` — پس از migrateهای RC-2 فقط به release هم‌نسل اسکیما (۲۲)؛ بازگشت به کد RC-1 بدون اثبات سازگاری امن نیست |

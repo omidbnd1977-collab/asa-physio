@@ -12,18 +12,18 @@ Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده
 
 ### جداسازی APP_SHA و SCRIPT_SHA (الگوی امن RC-1، مقادیر RC-2)
 
-- **کد برنامه (APP_SHA):** دقیقاً `832d95b8b37c3f46787596b307aaa844ae9052b3`  
-  (شامل migrationهای `0020`…`0022`؛ **فاقد** `0023_appointment_documents.sql`)
-- **ابزار Deploy (SCRIPT_SHA):** commit بعدی روی شاخهٔ tooling پین RC-2 که `ops/deploy_production_pin.sh` را با allowlist `0018…0022` و `EXPECTED_MIG_COUNT=22` دارد. باید **descendant** از APP_SHA باشد.
+- **کد برنامه (APP_SHA):** دقیقاً `7db56b68d74a330650bb1fad7c03dfccfaae2c16`  
+  (شامل migrationهای `0020`…`0022`؛ **فاقد** `0023_appointment_documents.sql`؛ tip فعلی `main` پس از جمعهٔ بسته‌شدهٔ هفتگی)
+- **ابزار Deploy (SCRIPT_SHA):** commit tooling پین RC-2 که `ops/deploy_production_pin.sh` را با allowlist `0018…0022` و `EXPECTED_MIG_COUNT=22` و `REQUIRED_SHA` برابر همین APP_SHA دارد. باید **descendant** از APP_SHA باشد.
 - پین اسکریپت هر migration خارج از allowlist (از جمله `0023` اگر در tree ظاهر شود) را fail-closed رد می‌کند.
 
-اگر `git show 832d95b8` روی VPS خطای `bad object` داد، اول objectها را بیاورید:
+اگر `git show 7db56b68` روی VPS خطای `bad object` داد، اول objectها را بیاورید:
 
 ```bash
 cd /opt/asa-physio
 git fetch origin main
 # و/یا fetch commit tooling پین RC-2 اگر هنوز روی main نیست
-git cat-file -t 832d95b8b37c3f46787596b307aaa844ae9052b3
+git cat-file -t 7db56b68d74a330650bb1fad7c03dfccfaae2c16
 git cat-file -t <SCRIPT_SHA>
 ```
 
@@ -38,7 +38,7 @@ git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
   | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
 
 # 2) tree اپ را روی APP_SHA بگذارید (نه reset --hard؛ checkout detached کافی است)
-git -C "$APP_REPO" checkout --detach 832d95b8b37c3f46787596b307aaa844ae9052b3
+git -C "$APP_REPO" checkout --detach 7db56b68d74a330650bb1fad7c03dfccfaae2c16
 
 # 3) Deploy را از bundle بیرونی اجرا کنید
 CONFIRM_PRODUCTION=YES \
@@ -49,7 +49,7 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 
 اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل (اسکریپت +
 `production_pin_guards.py`) همان blobهای `SCRIPT_SOURCE_SHA` هستند، و `HEAD` اپ باید
-دقیقاً `832d95b8…` و working tree تمیز باشد. قبل از هر تغییر، SHAی HEAD و وضعیت سرویس
+دقیقاً `7db56b68…` و working tree تمیز باشد. قبل از هر تغییر، SHAی HEAD و وضعیت سرویس
 `asa-physio` ثبت و چاپ می‌شود. فقط migrationهای `0018`…`0022` (checksum-pinned)،
 backup تأییدشده، و `systemctl restart asa-physio`. ایمنی SMS از فایل unit +
 `EnvironmentFile`ها ثابت می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`،

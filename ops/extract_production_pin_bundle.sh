@@ -2,7 +2,7 @@
 # Extract Production pin deploy tooling from SCRIPT_SHA without changing HEAD.
 #
 # Separation of concerns (RC-2):
-# - Application tree will run at APP_SHA (832d95b8… — migrations through 0022, no 0023)
+# - Application tree will run at APP_SHA (7db56b68… — migrations through 0022, no 0023)
 # - Deploy script bytes come only from SCRIPT_SHA (RC-2 tooling commit; descendant of APP_SHA)
 #
 # Does NOT: checkout, reset, migrate, restart, or touch the database.
