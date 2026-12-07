@@ -1,4 +1,4 @@
-"""Unit tests for RC-1 production pin guards (SMS env resolve + release verify)."""
+"""Unit tests for RC-2 production pin guards (live SMS policy + release verify)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from ops.production_pin_guards import (
+    ALLOWED_LIVE_NOTIFY_PROVIDERS,
+    PIN_MIGRATE_SAFE_ENV,
+    REQUIRED_LIVE_SERVICE,
     assert_live_pre_snapshot,
+    assert_live_service_settings,
+    assert_migrate_safe_env,
     assert_rollback_release_compatible,
     assert_safe_sms_settings,
     is_install_noise,
@@ -22,10 +27,29 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_SH = ROOT / "ops" / "deploy_production_pin.sh"
 
 
-def test_envfile_overridden_by_unit_environment(tmp_path: Path):
+def test_live_policy_constants_match_documented_production():
+    assert REQUIRED_LIVE_SERVICE == {
+        "SMS_PROVIDER": "smsir",
+        "REMINDER_BACKGROUND": "1",
+    }
+    assert frozenset({"webhook", "smsir"}) == ALLOWED_LIVE_NOTIFY_PROVIDERS
+    assert PIN_MIGRATE_SAFE_ENV == {
+        "NOTIFY_PROVIDER": "webhook",
+        "SMS_PROVIDER": "webhook",
+        "REMINDER_BACKGROUND": "0",
+    }
+    # Live and migrate-child surfaces must stay distinct.
+    assert REQUIRED_LIVE_SERVICE["SMS_PROVIDER"] != PIN_MIGRATE_SAFE_ENV["SMS_PROVIDER"]
+    assert (
+        REQUIRED_LIVE_SERVICE["REMINDER_BACKGROUND"] != PIN_MIGRATE_SAFE_ENV["REMINDER_BACKGROUND"]
+    )
+
+
+def test_envfile_smsir_wins_for_live_service(tmp_path: Path):
+    """Intended live: smsir + REMINDER_BACKGROUND=1; NOTIFY may be webhook (historical sink)."""
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
-        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\nSECRET=do-not-print\n",
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=1\nSECRET=do-not-print\n",
         encoding="utf-8",
     )
     unit = tmp_path / "asa-physio.service"
@@ -34,51 +58,131 @@ def test_envfile_overridden_by_unit_environment(tmp_path: Path):
             [
                 "[Service]",
                 f"EnvironmentFile=-{env_file.as_posix()}",
-                "Environment=SMS_PROVIDER=webhook",
-                "Environment=NOTIFY_PROVIDER=webhook",
-                "Environment=REMINDER_BACKGROUND=0",
             ]
         )
         + "\n",
         encoding="utf-8",
     )
     env = resolve_effective_env([unit])
-    proven = assert_safe_sms_settings(env)
+    proven = assert_live_service_settings(env)
     assert proven == {
-        "SMS_PROVIDER": "webhook",
+        "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "webhook",
-        "REMINDER_BACKGROUND": "0",
+        "REMINDER_BACKGROUND": "1",
     }
-    # Secret may be present in resolved env but must not be required/printed by assert.
     assert env.get("SECRET") == "do-not-print"
+    # Deprecated alias still points at live-service policy.
+    assert assert_safe_sms_settings(env) == proven
 
 
-def test_assert_sms_fails_when_live_provider_wins(tmp_path: Path):
+def test_live_accepts_smsir_notify_provider(tmp_path: Path):
+    """Go-live clinic alerts: NOTIFY_PROVIDER=smsir is production-legal on the live unit."""
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
-        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=0\n", encoding="utf-8"
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "asa-physio.service"
+    unit.write_text(f"[Service]\nEnvironmentFile={env_file.as_posix()}\n", encoding="utf-8")
+    proven = assert_live_service_settings(resolve_effective_env([unit]))
+    assert proven["NOTIFY_PROVIDER"] == "smsir"
+    assert proven["SMS_PROVIDER"] == "smsir"
+    assert proven["REMINDER_BACKGROUND"] == "1"
+
+
+def test_unit_environment_overrides_envfile_for_live(tmp_path: Path):
+    env_file = tmp_path / "runtime.env"
+    env_file.write_text(
+        "SMS_PROVIDER=webhook\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=0\n",
+        encoding="utf-8",
     )
     unit = tmp_path / "asa-physio.service"
     unit.write_text(
-        f"[Service]\nEnvironmentFile={env_file.as_posix()}\n",
+        "\n".join(
+            [
+                "[Service]",
+                f"EnvironmentFile=-{env_file.as_posix()}",
+                "Environment=SMS_PROVIDER=smsir",
+                "Environment=NOTIFY_PROVIDER=smsir",
+                "Environment=REMINDER_BACKGROUND=1",
+            ]
+        )
+        + "\n",
         encoding="utf-8",
     )
+    proven = assert_live_service_settings(resolve_effective_env([unit]))
+    assert proven == {
+        "SMS_PROVIDER": "smsir",
+        "NOTIFY_PROVIDER": "smsir",
+        "REMINDER_BACKGROUND": "1",
+    }
+
+
+def test_assert_live_rejects_migrate_child_values_on_service(tmp_path: Path):
+    """webhook/webhook/0 is correct for migrate child, wrong for the live unit."""
+    env_file = tmp_path / "runtime.env"
+    env_file.write_text(
+        "SMS_PROVIDER=webhook\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=0\n",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "asa-physio.service"
+    unit.write_text(f"[Service]\nEnvironmentFile={env_file.as_posix()}\n", encoding="utf-8")
     env = resolve_effective_env([unit])
-    with pytest.raises(RuntimeError, match="cannot prove SMS/Reminder safety"):
-        assert_safe_sms_settings(env)
+    with pytest.raises(RuntimeError, match="cannot prove live-service"):
+        assert_live_service_settings(env)
+    # Same values are valid as migrate-child overlays.
+    assert assert_migrate_safe_env(env) == PIN_MIGRATE_SAFE_ENV
 
 
-def test_drop_in_can_restore_safety(tmp_path: Path):
+def test_assert_live_rejects_file_and_telegram_notify(tmp_path: Path):
+    for bad in ("file", "telegram"):
+        env_file = tmp_path / f"runtime-{bad}.env"
+        env_file.write_text(
+            f"SMS_PROVIDER=smsir\nNOTIFY_PROVIDER={bad}\nREMINDER_BACKGROUND=1\n",
+            encoding="utf-8",
+        )
+        unit = tmp_path / f"asa-{bad}.service"
+        unit.write_text(f"[Service]\nEnvironmentFile={env_file.as_posix()}\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="NOTIFY_PROVIDER"):
+            assert_live_service_settings(resolve_effective_env([unit]))
+
+
+def test_assert_live_rejects_missing_keys(tmp_path: Path):
+    unit = tmp_path / "asa-physio.service"
+    unit.write_text("[Service]\nEnvironment=SMS_PROVIDER=smsir\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing:"):
+        assert_live_service_settings(resolve_effective_env([unit]))
+
+
+def test_drop_in_can_restore_live_policy(tmp_path: Path):
     base = tmp_path / "asa-physio.service"
     base.write_text(
-        "[Service]\nEnvironment=SMS_PROVIDER=smsir\n"
+        "[Service]\nEnvironment=SMS_PROVIDER=webhook\n"
         "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=0\n",
         encoding="utf-8",
     )
     drop = tmp_path / "override.conf"
-    drop.write_text("[Service]\nEnvironment=SMS_PROVIDER=webhook\n", encoding="utf-8")
+    drop.write_text(
+        "[Service]\nEnvironment=SMS_PROVIDER=smsir\n"
+        "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=1\n",
+        encoding="utf-8",
+    )
     env = resolve_effective_env([base, drop])
-    assert assert_safe_sms_settings(env)["SMS_PROVIDER"] == "webhook"
+    proven = assert_live_service_settings(env)
+    assert proven["SMS_PROVIDER"] == "smsir"
+    assert proven["REMINDER_BACKGROUND"] == "1"
+    assert proven["NOTIFY_PROVIDER"] == "webhook"
+
+
+def test_migrate_safe_env_rejects_live_values():
+    with pytest.raises(RuntimeError, match="cannot prove migrate-child"):
+        assert_migrate_safe_env(
+            {
+                "SMS_PROVIDER": "smsir",
+                "NOTIFY_PROVIDER": "smsir",
+                "REMINDER_BACKGROUND": "1",
+            }
+        )
 
 
 def _complete_release(rel: Path, *, schema: str = "22", git_sha: str = "abc") -> None:
@@ -231,7 +335,22 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "assert-backup-counts" in text
     assert "asa-*.db.gz" not in text
     assert "BACKUP_KEEP=0" in text
+    # Live preflight vs migrate-child overlays are documented separately.
+    assert "live-service SMS/notify/reminder policy" in text
+    assert "Child-only overlays" in text
+    assert "parent unchanged" in text
+    # Final summary must not claim live service stays on migrate-child overlays.
+    assert "SMS_PROVIDER/NOTIFY remain webhook" not in text
+    assert "live SMS/notify/reminder unchanged" in text
+    assert "SMS_PROVIDER=smsir" in text
+    assert "REMINDER_BACKGROUND=1" in text
+    assert "NOTIFY_PROVIDER=proven live" in text
+    assert "migrate child only used webhook/webhook/0 overlays" in text
+    # Migrate child still forced to safe overlays.
     assert "NOTIFY_PROVIDER=webhook" in text
     assert "SMS_PROVIDER=webhook" in text
     assert "REMINDER_BACKGROUND=0" in text
     assert "python3 -m api.db --only" in text
+    migrate_section = text[text.index("migrate only") :]
+    assert "sed -i" not in migrate_section
+    assert "tee" not in migrate_section.lower()
