@@ -27,7 +27,16 @@ PIN_MIGRATE_SAFE_ENV = {
 }
 
 RELEASE_REQUIRED_DIRS = ("api", "migrations", "public")
-RELEASE_REQUIRED_FILES = ("build_static.py", "GIT_SHA", "SCRIPT_SOURCE_SHA")
+RELEASE_REQUIRED_FILES = (
+    "build_static.py",
+    "GIT_SHA",
+    "SCRIPT_SOURCE_SHA",
+    "SCHEMA_MIGRATIONS",
+)
+INSTALL_DIRS = RELEASE_REQUIRED_DIRS
+INSTALL_FILES = ("build_static.py",)
+DEFAULT_EXPECTED_SCHEMA = 22
+RC1_FORBIDDEN_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 
 BACKUP_BUNDLE_PREFIX = "asa-"
 BACKUP_OK_MARKER = "OK"
@@ -188,6 +197,104 @@ def verify_release_snapshot(reldir: Path) -> None:
             raise RuntimeError(f"release incomplete: empty file {name}")
 
 
+def read_release_schema_migrations(reldir: Path) -> int:
+    """Return SCHEMA_MIGRATIONS marker from a release snapshot."""
+    marker = reldir / "SCHEMA_MIGRATIONS"
+    if not marker.is_file():
+        raise FileNotFoundError(
+            f"release {reldir} missing SCHEMA_MIGRATIONS — refuse rollback without schema proof"
+        )
+    raw = marker.read_text(encoding="utf-8").strip()
+    if not raw.isdigit():
+        raise RuntimeError(f"invalid SCHEMA_MIGRATIONS in {reldir}: {raw!r}")
+    return int(raw)
+
+
+def read_release_git_sha(reldir: Path) -> str:
+    path = reldir / "GIT_SHA"
+    if not path.is_file():
+        raise FileNotFoundError(f"release {reldir} missing GIT_SHA")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def assert_rollback_release_compatible(
+    reldir: Path,
+    *,
+    expected_schema: int = DEFAULT_EXPECTED_SCHEMA,
+    forbid_git_sha: str | None = RC1_FORBIDDEN_SHA,
+) -> dict[str, str | int]:
+    """Fail closed unless release is marked for the expected schema and not a forbidden pin."""
+    verify_release_snapshot(reldir)
+    schema = read_release_schema_migrations(reldir)
+    if schema != expected_schema:
+        raise RuntimeError(
+            f"release {reldir.name} SCHEMA_MIGRATIONS={schema} "
+            f"(required {expected_schema}) — refusing incompatible code rollback"
+        )
+    git_sha = read_release_git_sha(reldir)
+    if forbid_git_sha and (git_sha == forbid_git_sha or git_sha.startswith(forbid_git_sha[:12])):
+        raise RuntimeError(
+            f"release {reldir.name} GIT_SHA={git_sha} is forbidden for schema-"
+            f"{expected_schema} rollback (RC-1 pin)"
+        )
+    return {"release": reldir.name, "schema": schema, "git_sha": git_sha}
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def iter_install_files(root: Path) -> list[Path]:
+    """Relative file paths under the install payload (deterministic order)."""
+    out: list[Path] = []
+    for name in INSTALL_DIRS:
+        base = root / name
+        if not base.is_dir():
+            raise FileNotFoundError(f"missing install dir: {base}")
+        for path in sorted(base.rglob("*")):
+            if path.is_file():
+                out.append(path.relative_to(root))
+    for name in INSTALL_FILES:
+        path = root / name
+        if not path.is_file():
+            raise FileNotFoundError(f"missing install file: {path}")
+        out.append(path.relative_to(root))
+    return out
+
+
+def verify_live_matches_release(live_root: Path, reldir: Path) -> int:
+    """Require live install paths to match the release snapshot byte-for-byte."""
+    verify_release_snapshot(reldir)
+    live_root = live_root.resolve()
+    reldir = reldir.resolve()
+    expected = iter_install_files(reldir)
+    live_set = {p.as_posix() for p in iter_install_files(live_root)}
+    rel_set = {p.as_posix() for p in expected}
+    missing = sorted(rel_set - live_set)
+    extra = sorted(live_set - rel_set)
+    if missing or extra:
+        raise RuntimeError(
+            f"live install path set differs from release: missing={missing[:20]} extra={extra[:20]}"
+        )
+    mismatched: list[str] = []
+    for rel in expected:
+        live_path = live_root / rel
+        rel_path = reldir / rel
+        if _file_sha256(live_path) != _file_sha256(rel_path):
+            mismatched.append(rel.as_posix())
+            if len(mismatched) >= 20:
+                break
+    if mismatched:
+        raise RuntimeError(f"live files differ from release: {mismatched}")
+    return len(expected)
+
+
 def migrate_safe_environ(base: dict[str, str] | None = None) -> dict[str, str]:
     """Return env for a pin-migrate subprocess: base copy + webhook/0 overlays.
 
@@ -295,6 +402,24 @@ def _cmd_verify_release(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_assert_rollback_release(args: argparse.Namespace) -> int:
+    info = assert_rollback_release_compatible(
+        Path(args.reldir),
+        expected_schema=args.expected_schema,
+        forbid_git_sha=args.forbid_git_sha or None,
+    )
+    print(f"rollback_release_ok={info['release']}")
+    print(f"schema={info['schema']}")
+    print(f"git_sha={info['git_sha']}")
+    return 0
+
+
+def _cmd_verify_live_install(args: argparse.Namespace) -> int:
+    n = verify_live_matches_release(Path(args.live_root), Path(args.reldir))
+    print(f"live_matches_release files={n}")
+    return 0
+
+
 def _cmd_select_backup(args: argparse.Namespace) -> int:
     bundle = select_latest_ok_backup_bundle(Path(args.backup_dir))
     print(bundle)
@@ -330,6 +455,32 @@ def main(argv: list[str] | None = None) -> int:
     p_rel = sub.add_parser("verify-release", help="Verify release snapshot completeness")
     p_rel.add_argument("reldir", help="Path to releases/<id>")
     p_rel.set_defaults(func=_cmd_verify_release)
+
+    p_rb = sub.add_parser(
+        "assert-rollback-release",
+        help="Require SCHEMA_MIGRATIONS marker + refuse forbidden GIT_SHA (e.g. RC-1)",
+    )
+    p_rb.add_argument("reldir", help="Path to releases/<id>")
+    p_rb.add_argument(
+        "--expected-schema",
+        type=int,
+        default=DEFAULT_EXPECTED_SCHEMA,
+        help="Required SCHEMA_MIGRATIONS value (default 22)",
+    )
+    p_rb.add_argument(
+        "--forbid-git-sha",
+        default=RC1_FORBIDDEN_SHA,
+        help="Refuse this GIT_SHA prefix/exact (empty to disable)",
+    )
+    p_rb.set_defaults(func=_cmd_assert_rollback_release)
+
+    p_live = sub.add_parser(
+        "verify-live-install",
+        help="Require live api/migrations/public/build_static.py match a release snapshot",
+    )
+    p_live.add_argument("live_root", help="Application WorkingDirectory (e.g. /opt/asa-physio)")
+    p_live.add_argument("reldir", help="Path to releases/<id>")
+    p_live.set_defaults(func=_cmd_verify_live_install)
 
     p_bak = sub.add_parser(
         "select-backup",

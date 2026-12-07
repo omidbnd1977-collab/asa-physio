@@ -241,6 +241,11 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "treatment_sessions count changed" in text
     assert 'count_sql "$DB_PATH" treatment_sessions' in text
     assert "--treatment-sessions" in text
+    assert "git archive" in text
+    assert "verify-live-install" in text
+    assert "systemctl restart" in text
+    assert "git checkout " not in text
+    assert "checkout --detach" not in text
     # Safe migrate block immediately around api.db
     assert "env \\" in text
     assert "NOTIFY_PROVIDER=webhook \\" in text
@@ -252,3 +257,14 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "sed -i" not in migrate_section
     assert "tee" not in migrate_section.lower()
     assert '"./.env.${ENVNAME}"' in text
+
+
+def test_rollback_script_uses_systemd_on_production_and_guards_schema():
+    text = (ROOT / "ops" / "rollback.sh").read_text(encoding="utf-8")
+    assert '"$ENVNAME" == "production"' in text
+    assert "systemctl restart" in text
+    assert "assert-rollback-release" in text
+    assert "verify-live-install" in text
+    assert "SCHEMA_MIGRATIONS" in text
+    assert "ops/serve.sh restart" in text  # non-production path retained
+    assert "database was not restored" in text

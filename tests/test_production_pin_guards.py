@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from ops.production_pin_guards import (
+    assert_rollback_release_compatible,
     assert_safe_sms_settings,
     resolve_effective_env,
+    verify_live_matches_release,
     verify_release_snapshot,
 )
 
@@ -75,19 +77,24 @@ def test_drop_in_can_restore_safety(tmp_path: Path):
     assert assert_safe_sms_settings(env)["SMS_PROVIDER"] == "webhook"
 
 
+def _complete_release(rel: Path, *, schema: str = "22", git_sha: str = "abc") -> None:
+    for name in ("api", "migrations", "public"):
+        d = rel / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "marker.txt").write_text("x", encoding="utf-8")
+    (rel / "build_static.py").write_text("# ok\n", encoding="utf-8")
+    (rel / "GIT_SHA").write_text(f"{git_sha}\n", encoding="utf-8")
+    (rel / "SCRIPT_SOURCE_SHA").write_text("def\n", encoding="utf-8")
+    (rel / "SCHEMA_MIGRATIONS").write_text(f"{schema}\n", encoding="utf-8")
+
+
 def test_verify_release_requires_essential_paths(tmp_path: Path):
     rel = tmp_path / "releases" / "demo"
     rel.mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="missing directory api"):
         verify_release_snapshot(rel)
 
-    for name in ("api", "migrations", "public"):
-        d = rel / name
-        d.mkdir()
-        (d / "marker.txt").write_text("x", encoding="utf-8")
-    (rel / "build_static.py").write_text("# ok\n", encoding="utf-8")
-    (rel / "GIT_SHA").write_text("abc\n", encoding="utf-8")
-    (rel / "SCRIPT_SOURCE_SHA").write_text("def\n", encoding="utf-8")
+    _complete_release(rel)
     verify_release_snapshot(rel)
 
 
@@ -98,18 +105,59 @@ def test_verify_release_rejects_empty_dir(tmp_path: Path):
     (rel / "build_static.py").write_text("x", encoding="utf-8")
     (rel / "GIT_SHA").write_text("x", encoding="utf-8")
     (rel / "SCRIPT_SOURCE_SHA").write_text("x", encoding="utf-8")
+    (rel / "SCHEMA_MIGRATIONS").write_text("22\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="directory api is empty"):
         verify_release_snapshot(rel)
 
 
+def test_assert_rollback_release_requires_schema_22(tmp_path: Path):
+    rel = tmp_path / "releases" / "bad"
+    _complete_release(rel, schema="19", git_sha="7db56b68deadbeef")
+    with pytest.raises(RuntimeError, match="SCHEMA_MIGRATIONS=19"):
+        assert_rollback_release_compatible(rel, expected_schema=22)
+
+
+def test_assert_rollback_release_rejects_rc1_git_sha(tmp_path: Path):
+    rel = tmp_path / "releases" / "rc1"
+    _complete_release(rel, schema="22", git_sha="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635")
+    with pytest.raises(RuntimeError, match="forbidden"):
+        assert_rollback_release_compatible(rel, expected_schema=22)
+
+
+def test_verify_live_matches_release_ok_and_detects_drift(tmp_path: Path):
+    rel = tmp_path / "releases" / "good"
+    live = tmp_path / "live"
+    _complete_release(rel)
+    for name in ("api", "migrations", "public"):
+        d = live / name
+        d.mkdir(parents=True)
+        (d / "marker.txt").write_text("x", encoding="utf-8")
+    (live / "build_static.py").write_text("# ok\n", encoding="utf-8")
+    assert verify_live_matches_release(live, rel) >= 4
+
+    (live / "api" / "marker.txt").write_text("changed\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="live files differ"):
+        verify_live_matches_release(live, rel)
+
+
 def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     text = DEPLOY_SH.read_text(encoding="utf-8")
-    assert "cp -a api migrations public build_static.py" in text
-    assert "|| true" not in text.split("snapshot release")[-1].split("restart via systemd")[0]
+    assert "git archive" in text
+    assert "verify-live-install" in text
+    assert "local-preserve-" in text
+    assert "rsync -a --delete" in text
+    assert "systemctl restart" in text
+    # Forbid mutating git invocations (comments may mention the words).
+    assert "git checkout " not in text
+    assert "git reset " not in text
+    assert "git clean " not in text
+    assert "git pull " not in text
+    assert "checkout --detach" not in text
     # No automatic prune of prior releases in this pin path.
-    assert "rm -rf" not in text
     assert "tail -n +6" not in text
     assert "verify-release" in text
+    assert "assert-rollback-release" in text
+    assert "SCHEMA_MIGRATIONS" in text
     assert "recorded_head=" in text
     assert "recorded_service_state=" in text
     assert "assert-sms" in text
