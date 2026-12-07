@@ -18,6 +18,10 @@ Two separate fail-closed surfaces (do not conflate them):
 
    Pin deploy must **not** rewrite these parent/systemd values.
 
+   Live inspection is **read-only**: open the unit/EnvironmentFile when permitted,
+   otherwise ``sudo -n cat -- <path>`` (no ``chmod``/``chown``, no service edits).
+   Only non-secret policy keys are printed; secret values must never be logged.
+
 2) **Migration child** (``PIN_MIGRATE_SAFE_ENV`` / deploy ``env … python3 -m api.db``)
    Isolated subprocess overlays only — never written back to unit/``.env``:
 
@@ -33,8 +37,12 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+
+ElevatedReader = Callable[[Path], str]
 
 # Live systemd / EnvironmentFile effective values for Production pin preflight.
 REQUIRED_LIVE_SERVICE = {
@@ -79,6 +87,9 @@ _ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _UNIT_ENV = re.compile(r"^Environment=(.+)$")
 _UNIT_ENVFILE = re.compile(r"^EnvironmentFile=(-?)(.+)$")
 
+# Keys that assert-sms / live proof may print. Everything else in env files is secret.
+LIVE_POLICY_PRINT_KEYS = ("SMS_PROVIDER", "NOTIFY_PROVIDER", "REMINDER_BACKGROUND")
+
 
 def _strip_unit_value(raw: str) -> str:
     value = raw.strip()
@@ -87,10 +98,49 @@ def _strip_unit_value(raw: str) -> str:
     return value
 
 
-def parse_env_file(path: Path) -> dict[str, str]:
+def _sudo_cat_readonly(path: Path) -> str:
+    """Read ``path`` via non-interactive sudo cat. Never chmod/chown; never mutates the file."""
+    proc = subprocess.run(
+        ["sudo", "-n", "cat", "--", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise PermissionError(
+            f"cannot read {path} with required access "
+            f"(sudo -n cat failed; do not chmod/chown the file): {detail or proc.returncode}"
+        )
+    return proc.stdout
+
+
+def read_text_readonly(
+    path: Path,
+    *,
+    elevated_reader: ElevatedReader | None = None,
+) -> str:
+    """Read unit/env text for live inspection without changing ownership or mode.
+
+    Tries a normal open first. On ``PermissionError``, uses ``elevated_reader`` or
+    ``sudo -n cat`` so root-owned EnvironmentFiles (e.g. runtime overrides) can be
+    inspected. Never calls chmod/chown and never rewrites the file.
+    """
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except PermissionError:
+        reader = elevated_reader or _sudo_cat_readonly
+        return reader(path)
+
+
+def parse_env_file(
+    path: Path,
+    *,
+    elevated_reader: ElevatedReader | None = None,
+) -> dict[str, str]:
     """Parse KEY=VALUE lines; ignore comments/blank. Values are not logged by callers."""
     out: dict[str, str] = {}
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = read_text_readonly(path, elevated_reader=elevated_reader)
     for line in text.splitlines():
         raw = line.strip()
         if not raw or raw.startswith("#"):
@@ -104,11 +154,15 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return out
 
 
-def parse_unit_file(path: Path) -> tuple[list[tuple[bool, Path]], list[str]]:
+def parse_unit_file(
+    path: Path,
+    *,
+    elevated_reader: ElevatedReader | None = None,
+) -> tuple[list[tuple[bool, Path]], list[str]]:
     """Return (EnvironmentFile entries, Environment= assignment strings) from a unit file."""
     env_files: list[tuple[bool, Path]] = []
     env_assigns: list[str] = []
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = read_text_readonly(path, elevated_reader=elevated_reader)
     for line in text.splitlines():
         raw = line.strip()
         if not raw or raw.startswith("#") or raw.startswith(";"):
@@ -158,8 +212,15 @@ def apply_environment_assignments(env: dict[str, str], assignments: list[str]) -
             env[m.group(1)] = m.group(2)
 
 
-def resolve_effective_env(unit_paths: list[Path]) -> dict[str, str]:
-    """Resolve effective env from unit + drop-ins: EnvironmentFile then Environment= (order preserved)."""
+def resolve_effective_env(
+    unit_paths: list[Path],
+    *,
+    elevated_reader: ElevatedReader | None = None,
+) -> dict[str, str]:
+    """Resolve effective env from unit + drop-ins: EnvironmentFile then Environment= (order preserved).
+
+    Read-only: never chmod/chown files and never mutate systemd unit settings.
+    """
     if not unit_paths:
         raise ValueError("no unit paths provided")
     for path in unit_paths:
@@ -171,13 +232,13 @@ def resolve_effective_env(unit_paths: list[Path]) -> dict[str, str]:
     # Environment= as they appear per-file is closer to systemd (per-file: files then env).
     env: dict[str, str] = {}
     for path in unit_paths:
-        env_files, env_assigns = parse_unit_file(path)
+        env_files, env_assigns = parse_unit_file(path, elevated_reader=elevated_reader)
         for optional, file_path in env_files:
             if not file_path.is_file():
                 if optional:
                     continue
                 raise FileNotFoundError(f"EnvironmentFile missing: {file_path}")
-            env.update(parse_env_file(file_path))
+            env.update(parse_env_file(file_path, elevated_reader=elevated_reader))
         apply_environment_assignments(env, env_assigns)
     return env
 
@@ -251,10 +312,7 @@ def assert_migrate_safe_env(env: dict[str, str]) -> dict[str, str]:
         if wrong:
             parts.append("mismatch: " + "; ".join(wrong))
         raise RuntimeError(
-            "cannot prove migrate-child SMS/notify/reminder safety "
-            + "("
-            + "; ".join(parts)
-            + ")"
+            "cannot prove migrate-child SMS/notify/reminder safety " + "(" + "; ".join(parts) + ")"
         )
     return proven
 
@@ -565,7 +623,7 @@ def _cmd_assert_sms(args: argparse.Namespace) -> int:
     env = resolve_effective_env(paths)
     proven = assert_live_service_settings(env)
     # Print only non-secret policy keys we verified (never API keys / phones / secrets).
-    for key in ("SMS_PROVIDER", "NOTIFY_PROVIDER", "REMINDER_BACKGROUND"):
+    for key in LIVE_POLICY_PRINT_KEYS:
         print(f"proven_live_{key}={proven[key]}")
     return 0
 
