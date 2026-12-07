@@ -73,6 +73,8 @@ SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-phy
    `SMS_PROVIDER=smsir`، `REMINDER_BACKGROUND=1`، و
    `NOTIFY_PROVIDER` ∈ `{webhook, smsir}` باشد (`file` و `telegram` رد می‌شوند).
    Deploy پین این مقادیر parent/systemd را عوض نمی‌کند.
+   خواندن تنظیمات فقط‌خواندنی است (در صورت نیاز `sudo -n cat`؛ بدون
+   `chmod`/`chown` و بدون نمایش Secret).
 2. **فرزند migrate** — فقط overlay موقتی روی subprocess:
    `NOTIFY_PROVIDER=webhook`، `SMS_PROVIDER=webhook`، `REMINDER_BACKGROUND=0`
    (`PIN_MIGRATE_SAFE_ENV`). هرگز به unit یا `.env` نوشته نمی‌شود.

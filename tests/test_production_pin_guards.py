@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from ops.production_pin_guards import (
     ALLOWED_LIVE_NOTIFY_PROVIDERS,
+    LIVE_POLICY_PRINT_KEYS,
     PIN_MIGRATE_SAFE_ENV,
     REQUIRED_LIVE_SERVICE,
     assert_live_pre_snapshot,
@@ -17,6 +22,7 @@ from ops.production_pin_guards import (
     assert_safe_sms_settings,
     is_install_noise,
     list_unexpected_live_files,
+    read_text_readonly,
     resolve_effective_env,
     verify_live_matches_release,
     verify_release_snapshot,
@@ -25,6 +31,8 @@ from ops.production_pin_guards import (
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_SH = ROOT / "ops" / "deploy_production_pin.sh"
+GUARDS_PY = ROOT / "ops" / "production_pin_guards.py"
+PYTHON = sys.executable
 
 
 def test_live_policy_constants_match_documented_production():
@@ -185,6 +193,119 @@ def test_migrate_safe_env_rejects_live_values():
         )
 
 
+def test_read_text_readonly_uses_elevated_access_without_chmod(tmp_path: Path):
+    """Unreadable EnvironmentFile is read via elevated access; mode/owner stay untouched."""
+    secret = "do-not-print-secret-value-9f3a"
+    env_file = tmp_path / "runtime-overrides.env"
+    body = (
+        "SMS_PROVIDER=smsir\n"
+        "NOTIFY_PROVIDER=webhook\n"
+        "REMINDER_BACKGROUND=1\n"
+        f"SMS_API_KEY={secret}\n"
+    )
+    env_file.write_text(body, encoding="utf-8")
+    env_file.chmod(0o000)
+    mode_before = env_file.stat().st_mode
+    owner_before = (env_file.stat().st_uid, env_file.stat().st_gid)
+
+    elev_calls: list[Path] = []
+
+    def elev(path: Path) -> str:
+        elev_calls.append(path)
+        # Simulate sudo -n cat without changing the file.
+        assert (path.stat().st_mode & 0o777) == 0
+        return body
+
+    text = read_text_readonly(env_file, elevated_reader=elev)
+    assert "SMS_PROVIDER=smsir" in text
+    assert elev_calls == [env_file]
+    assert env_file.stat().st_mode == mode_before
+    assert (env_file.stat().st_uid, env_file.stat().st_gid) == owner_before
+    env_file.chmod(0o600)
+
+
+def test_resolve_effective_env_reads_unreadable_envfile_via_elevated(tmp_path: Path):
+    secret = "live-secret-must-stay-unread-in-logs"
+    env_file = tmp_path / "runtime.env"
+    env_file.write_text(
+        f"SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\nSECRET_KEY={secret}\n",
+        encoding="utf-8",
+    )
+    env_file.chmod(0o000)
+    mode_before = stat.S_IMODE(env_file.stat().st_mode)
+
+    unit = tmp_path / "asa-physio.service"
+    unit.write_text(f"[Service]\nEnvironmentFile={env_file.as_posix()}\n", encoding="utf-8")
+
+    def elev(path: Path) -> str:
+        assert path == env_file
+        return (
+            "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n"
+            f"SECRET_KEY={secret}\n"
+        )
+
+    env = resolve_effective_env([unit], elevated_reader=elev)
+    proven = assert_live_service_settings(env)
+    assert proven == {
+        "SMS_PROVIDER": "smsir",
+        "NOTIFY_PROVIDER": "smsir",
+        "REMINDER_BACKGROUND": "1",
+    }
+    assert env["SECRET_KEY"] == secret
+    assert stat.S_IMODE(env_file.stat().st_mode) == mode_before
+    env_file.chmod(0o600)
+
+
+def test_assert_sms_cli_prints_only_policy_keys_never_secrets(tmp_path: Path):
+    secret = "super-secret-api-key-should-not-appear"
+    phone = "09121112233"
+    env_file = tmp_path / "runtime.env"
+    env_file.write_text(
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=1\n"
+        f"SMS_API_KEY={secret}\nADMIN_NOTIFICATION_PHONE={phone}\n",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "asa-physio.service"
+    unit.write_text(f"[Service]\nEnvironmentFile={env_file.as_posix()}\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [PYTHON, str(GUARDS_PY), "assert-sms", "--fragment", str(unit)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    for key in LIVE_POLICY_PRINT_KEYS:
+        assert f"proven_live_{key}=" in out
+    assert secret not in out
+    assert phone not in out
+    assert "SMS_API_KEY" not in out
+    assert "ADMIN_NOTIFICATION_PHONE" not in out
+    assert secret not in proc.stderr
+    assert phone not in proc.stderr
+
+
+def test_deploy_script_live_proof_is_readonly_no_chmod_chown_or_unit_edit():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    sms_idx = text.index("prove live-service SMS/notify/reminder policy")
+    # Preflight live proof ends before backup/DB work.
+    backup_idx = text.index("sha_file()", sms_idx)
+    live_proof = text[sms_idx:backup_idx]
+    assert "assert-sms" in live_proof
+    assert "systemctl edit" not in live_proof
+    assert "systemctl set-environment" not in live_proof
+    assert "systemctl restart" not in live_proof
+    assert "Do not change file mode/owner" in text
+    # Whole deploy script must not run mode/owner mutations (no chmod/chown commands).
+    assert "chmod " not in text
+    assert "chown " not in text
+    assert "chmod\t" not in text
+    assert "chown\t" not in text
+
+
 def _complete_release(rel: Path, *, schema: str = "22", git_sha: str = "abc") -> None:
     for name in ("api", "migrations", "public"):
         d = rel / name
@@ -329,6 +450,7 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "recorded_head=" in text
     assert "recorded_service_state=" in text
     assert "assert-sms" in text
+    assert "Do not change file mode/owner" in text
     assert "systemctl show asa-physio -p Environment --value" not in text
     assert "ops.backup_core verify" in text
     assert "select-backup" in text

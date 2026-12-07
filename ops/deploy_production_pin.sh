@@ -152,13 +152,15 @@ echo "   recorded_unit_fragment=${FRAGMENT_PATH}"
 DROP_IN_PATHS="$(systemctl show "$UNIT_NAME" -p DropInPaths --value 2>/dev/null || true)"
 echo "   recorded_unit_drop_ins=${DROP_IN_PATHS:-<none>}"
 
+# Read-only live proof: assert-sms opens unit/EnvironmentFile or sudo -n cat.
+# Do not change file mode/owner and do not edit/restart the unit here.
 log "prove live-service SMS/notify/reminder policy from unit + EnvironmentFile (not migrate-child)"
 SMS_ARGS=(--fragment "$FRAGMENT_PATH")
 # shellcheck disable=SC2206
 DROP_ARR=( $DROP_IN_PATHS )
 for drop in "${DROP_ARR[@]+"${DROP_ARR[@]}"}"; do
   [[ -n "$drop" ]] || continue
-  [[ -f "$drop" ]] || die "drop-in path not readable: $drop"
+  [[ -e "$drop" ]] || die "drop-in path missing: $drop"
   SMS_ARGS+=(--drop-in "$drop")
 done
 python3 "$GUARDS_PY" assert-sms "${SMS_ARGS[@]}" \
