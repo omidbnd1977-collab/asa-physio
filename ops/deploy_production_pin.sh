@@ -152,7 +152,7 @@ echo "   recorded_unit_fragment=${FRAGMENT_PATH}"
 DROP_IN_PATHS="$(systemctl show "$UNIT_NAME" -p DropInPaths --value 2>/dev/null || true)"
 echo "   recorded_unit_drop_ins=${DROP_IN_PATHS:-<none>}"
 
-log "prove SMS/Reminder safety from unit + EnvironmentFile"
+log "prove live-service SMS/notify/reminder policy from unit + EnvironmentFile (not migrate-child)"
 SMS_ARGS=(--fragment "$FRAGMENT_PATH")
 # shellcheck disable=SC2206
 DROP_ARR=( $DROP_IN_PATHS )
@@ -162,7 +162,7 @@ for drop in "${DROP_ARR[@]+"${DROP_ARR[@]}"}"; do
   SMS_ARGS+=(--drop-in "$drop")
 done
 python3 "$GUARDS_PY" assert-sms "${SMS_ARGS[@]}" \
-  || die "SMS/Reminder safety not proven — refusing deploy (will not enable live SMS/Reminder)"
+  || die "live-service SMS/notify/reminder policy not proven — refusing deploy (parent/systemd left unchanged)"
 
 sha_file() { sha256sum "$1" | awk '{print $1}'; }
 
@@ -426,7 +426,8 @@ echo "   initial_rollback_target=${SAFE_ROLLBACK_TARGET}"
 echo "   preserved_paths=${PRESERVE}"
 
 # --- 7) migrate (post-install) then restart ---
-log "migrate only ${ALLOWED_MIG_VERSIONS}"
+# Child-only overlays (PIN_MIGRATE_SAFE_ENV). Do NOT rewrite unit/.env; live stays smsir/1.
+log "migrate only ${ALLOWED_MIG_VERSIONS} (child: webhook/webhook/0; parent unchanged)"
 if ! env \
   NOTIFY_PROVIDER=webhook \
   SMS_PROVIDER=webhook \
@@ -450,7 +451,7 @@ POST_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 [[ "$POST_TREATMENT_SESSIONS" == "$PRE_TREATMENT_SESSIONS" ]] \
   || rollback_after_install_failure "treatment_sessions count changed"
 
-log "restart via systemd (does not alter SMS/Reminder unit settings)"
+log "restart via systemd (does not alter live SMS/notify/reminder unit settings)"
 if ! sudo systemctl restart "$UNIT_NAME"; then
   rollback_after_install_failure "systemctl restart $UNIT_NAME failed"
 fi

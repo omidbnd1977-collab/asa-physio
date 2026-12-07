@@ -38,6 +38,35 @@ def test_migrate_safe_environ_overlays_without_mutating_base():
     }
 
 
+def test_migrate_child_isolates_intended_live_smsir_parent():
+    """Proof: live smsir + REMINDER_BACKGROUND=1 parent stays unchanged; child is webhook/0."""
+    from ops.production_pin_guards import assert_live_service_settings, assert_migrate_safe_env
+
+    parent = {
+        "APP_ENV": "production",
+        "SMS_PROVIDER": "smsir",
+        "NOTIFY_PROVIDER": "webhook",  # effective VPS-style notify (historical sink)
+        "REMINDER_BACKGROUND": "1",
+        "SECRET_KEY": "parent-secret-untouched",
+    }
+    parent_snapshot = dict(parent)
+    assert assert_live_service_settings(parent) == {
+        "SMS_PROVIDER": "smsir",
+        "NOTIFY_PROVIDER": "webhook",
+        "REMINDER_BACKGROUND": "1",
+    }
+    child = migrate_safe_environ(parent)
+    assert parent == parent_snapshot
+    assert assert_migrate_safe_env(child) == PIN_MIGRATE_SAFE_ENV
+    assert child["SECRET_KEY"] == "parent-secret-untouched"
+    assert child["SMS_PROVIDER"] == "webhook"
+    assert child["REMINDER_BACKGROUND"] == "0"
+    # Parent dict still holds live production values.
+    assert parent["SMS_PROVIDER"] == "smsir"
+    assert parent["REMINDER_BACKGROUND"] == "1"
+    assert parent["NOTIFY_PROVIDER"] == "webhook"
+
+
 def test_settings_import_rejects_telegram_in_production():
     """Fresh interpreter: production + telegram must fail (reproduces pin failure)."""
     code = textwrap.dedent(
@@ -231,6 +260,7 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "BACKUP_KEEP=0" in text
     assert "ops.backup_core verify" in text
     assert "assert-sms" in text
+    assert "live-service SMS/notify/reminder policy" in text
     assert "assert-backup-counts" in text
     assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in text
     assert "EXPECTED_MIG_COUNT=22" in text
@@ -246,11 +276,13 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "systemctl restart" in text
     assert "git checkout " not in text
     assert "checkout --detach" not in text
-    # Safe migrate block immediately around api.db
+    # Safe migrate block immediately around api.db (child overlays only)
     assert "env \\" in text
     assert "NOTIFY_PROVIDER=webhook \\" in text
     assert "SMS_PROVIDER=webhook \\" in text
     assert "REMINDER_BACKGROUND=0 \\" in text
+    assert "Child-only overlays" in text
+    assert "parent unchanged" in text
     assert 'python3 -m api.db --only "$ALLOWED_MIG_VERSIONS"' in text
     # Must not rewrite secrets file (no in-place edit of .env.production around migrate)
     migrate_section = text[text.index("migrate only") :]

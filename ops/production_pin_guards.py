@@ -1,8 +1,32 @@
 """Guards for the RC-2 pinned Production deploy (SCRIPT_SHA tooling only).
 
 These helpers are extracted into the external pin bundle and must not depend on
-application-tree files at APP_SHA. Keep SMS/Reminder fail-closed proofs identical
-to RC-1; only the deploy allowlist/APP_SHA live in deploy_production_pin.sh.
+application-tree files at APP_SHA.
+
+Two separate fail-closed surfaces (do not conflate them):
+
+1) **Live systemd service** (``assert-sms`` / ``assert_live_service_settings``)
+   Validates the *running* unit + EnvironmentFile effective env. Expected values
+   match production go-live semantics in ``docs/SMS-PRODUCTION.md`` and
+   ``api/config.Settings`` production rules:
+
+   - ``SMS_PROVIDER=smsir`` — live patient/clinic SMS path (``file`` boots refuse)
+   - ``REMINDER_BACKGROUND=1`` — ``reminders.loop`` in FastAPI lifespan
+   - ``NOTIFY_PROVIDER`` ∈ ``{webhook, smsir}`` — clinic booking alerts.
+     ``webhook`` remains a production-legal sink; ``smsir`` is the go-live clinic
+     alert path. ``file`` and ``telegram`` are refused (boot/config semantics).
+
+   Pin deploy must **not** rewrite these parent/systemd values.
+
+2) **Migration child** (``PIN_MIGRATE_SAFE_ENV`` / deploy ``env … python3 -m api.db``)
+   Isolated subprocess overlays only — never written back to unit/``.env``:
+
+   - ``NOTIFY_PROVIDER=webhook``
+   - ``SMS_PROVIDER=webhook``
+   - ``REMINDER_BACKGROUND=0``
+
+   Keeps ``Settings()`` import during migrate free of go-live side effects
+   (e.g. telegram rejection) without changing the live service.
 """
 
 from __future__ import annotations
@@ -12,19 +36,24 @@ import re
 import sys
 from pathlib import Path
 
-REQUIRED_SMS = {
-    "SMS_PROVIDER": "webhook",
-    "NOTIFY_PROVIDER": "webhook",
-    "REMINDER_BACKGROUND": "0",
+# Live systemd / EnvironmentFile effective values for Production pin preflight.
+REQUIRED_LIVE_SERVICE = {
+    "SMS_PROVIDER": "smsir",
+    "REMINDER_BACKGROUND": "1",
 }
+# Exact allowlist for clinic notify on the live service (not the migrate child).
+ALLOWED_LIVE_NOTIFY_PROVIDERS = frozenset({"webhook", "smsir"})
+FORBIDDEN_LIVE_NOTIFY_PROVIDERS = frozenset({"file", "telegram"})
 
-# Child-process overrides for `python -m api.db` during pin deploy.
-# Must match REQUIRED_SMS; kept separate so tests can assert both surfaces.
+# Child-process overlays for `python -m api.db` during pin deploy only.
 PIN_MIGRATE_SAFE_ENV = {
     "NOTIFY_PROVIDER": "webhook",
     "SMS_PROVIDER": "webhook",
     "REMINDER_BACKGROUND": "0",
 }
+
+# Back-compat alias used by older comments/tests referring to migrate-child safety.
+REQUIRED_SMS = dict(PIN_MIGRATE_SAFE_ENV)
 
 RELEASE_REQUIRED_DIRS = ("api", "migrations", "public")
 RELEASE_REQUIRED_FILES = (
@@ -153,12 +182,60 @@ def resolve_effective_env(unit_paths: list[Path]) -> dict[str, str]:
     return env
 
 
-def assert_safe_sms_settings(env: dict[str, str]) -> dict[str, str]:
-    """Fail closed unless required SMS/notify/reminder safety keys match exactly."""
+def assert_live_service_settings(env: dict[str, str]) -> dict[str, str]:
+    """Fail closed unless live systemd SMS/notify/reminder match Production policy.
+
+    Does not validate or require secrets (API keys, phones). Callers must never print
+    secret values from ``env``.
+    """
     proven: dict[str, str] = {}
     missing: list[str] = []
     wrong: list[str] = []
-    for key, expected in REQUIRED_SMS.items():
+
+    for key, expected in REQUIRED_LIVE_SERVICE.items():
+        if key not in env:
+            missing.append(key)
+            continue
+        actual = env[key]
+        if actual != expected:
+            wrong.append(f"{key}={actual!r} (required {expected!r})")
+            continue
+        proven[key] = actual
+
+    if "NOTIFY_PROVIDER" not in env:
+        missing.append("NOTIFY_PROVIDER")
+    else:
+        notify = env["NOTIFY_PROVIDER"]
+        if notify in FORBIDDEN_LIVE_NOTIFY_PROVIDERS or notify not in ALLOWED_LIVE_NOTIFY_PROVIDERS:
+            wrong.append(
+                f"NOTIFY_PROVIDER={notify!r} "
+                f"(allowed {sorted(ALLOWED_LIVE_NOTIFY_PROVIDERS)}; "
+                f"forbidden {sorted(FORBIDDEN_LIVE_NOTIFY_PROVIDERS)})"
+            )
+        else:
+            proven["NOTIFY_PROVIDER"] = notify
+
+    if missing or wrong:
+        parts: list[str] = []
+        if missing:
+            parts.append("missing: " + ", ".join(missing))
+        if wrong:
+            parts.append("mismatch: " + "; ".join(wrong))
+        raise RuntimeError(
+            "cannot prove live-service SMS/notify/reminder policy from unit+EnvironmentFile "
+            + "("
+            + "; ".join(parts)
+            + ")"
+        )
+    return proven
+
+
+def assert_migrate_safe_env(env: dict[str, str]) -> dict[str, str]:
+    """Fail closed unless migrate-child overlays match PIN_MIGRATE_SAFE_ENV exactly."""
+    proven: dict[str, str] = {}
+    missing: list[str] = []
+    wrong: list[str] = []
+    for key, expected in PIN_MIGRATE_SAFE_ENV.items():
         if key not in env:
             missing.append(key)
             continue
@@ -174,12 +251,17 @@ def assert_safe_sms_settings(env: dict[str, str]) -> dict[str, str]:
         if wrong:
             parts.append("mismatch: " + "; ".join(wrong))
         raise RuntimeError(
-            "cannot prove SMS/Reminder safety from unit+EnvironmentFile "
+            "cannot prove migrate-child SMS/notify/reminder safety "
             + "("
             + "; ".join(parts)
             + ")"
         )
     return proven
+
+
+def assert_safe_sms_settings(env: dict[str, str]) -> dict[str, str]:
+    """Deprecated name: live-service policy (prefer ``assert_live_service_settings``)."""
+    return assert_live_service_settings(env)
 
 
 def verify_release_snapshot(reldir: Path) -> None:
@@ -476,14 +558,15 @@ def assert_backup_db_counts(
 
 
 def _cmd_assert_sms(args: argparse.Namespace) -> int:
+    """CLI name kept for deploy script compatibility; validates *live* service policy."""
     paths = [Path(args.fragment)]
     for drop in args.drop_in or []:
         paths.append(Path(drop))
     env = resolve_effective_env(paths)
-    proven = assert_safe_sms_settings(env)
-    # Print only non-secret safety keys we verified.
+    proven = assert_live_service_settings(env)
+    # Print only non-secret policy keys we verified (never API keys / phones / secrets).
     for key in ("SMS_PROVIDER", "NOTIFY_PROVIDER", "REMINDER_BACKGROUND"):
-        print(f"proven_{key}={proven[key]}")
+        print(f"proven_live_{key}={proven[key]}")
     return 0
 
 
@@ -566,7 +649,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_sms = sub.add_parser("assert-sms", help="Prove SMS/notify/reminder safety from unit files")
+    p_sms = sub.add_parser(
+        "assert-sms",
+        help="Prove live-service SMS/notify/reminder policy from unit+EnvironmentFile "
+        "(not migrate-child overlays)",
+    )
     p_sms.add_argument("--fragment", required=True, help="systemd FragmentPath")
     p_sms.add_argument(
         "--drop-in",

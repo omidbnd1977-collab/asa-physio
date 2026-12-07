@@ -64,9 +64,20 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 (`deploy_production_pin.sh` + `production_pin_guards.py` + `rollback.sh`) همان blobهای
 `SCRIPT_SOURCE_SHA` هستند. Rollback خودکار/دستی Production باید از همین باندل باشد، نه از
 `/opt/asa-physio/ops/rollback.sh` (که ممکن است ابزار APP_SHA/RC-1 باشد). قبل از هر تغییر،
-SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود. ایمنی SMS از فایل unit +
-`EnvironmentFile`ها ثابت می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`،
-`REMINDER_BACKGROUND=0`). Restore DB بدون مجوز جدا انجام نمی‌شود.
+SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود.
+
+**دو سطح جدا برای SMS/notify (fail-closed):**
+
+1. **سرویس live (systemd + EnvironmentFile)** — `assert-sms` /
+   `assert_live_service_settings`: باید
+   `SMS_PROVIDER=smsir`، `REMINDER_BACKGROUND=1`، و
+   `NOTIFY_PROVIDER` ∈ `{webhook, smsir}` باشد (`file` و `telegram` رد می‌شوند).
+   Deploy پین این مقادیر parent/systemd را عوض نمی‌کند.
+2. **فرزند migrate** — فقط overlay موقتی روی subprocess:
+   `NOTIFY_PROVIDER=webhook`، `SMS_PROVIDER=webhook`، `REMINDER_BACKGROUND=0`
+   (`PIN_MIGRATE_SAFE_ENV`). هرگز به unit یا `.env` نوشته نمی‌شود.
+
+Restore DB بدون مجوز جدا انجام نمی‌شود.
 
 ### RC-1 (تاریخی)
 
