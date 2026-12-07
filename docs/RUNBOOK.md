@@ -36,7 +36,15 @@ make serve                        # اجرا روی PORT
 2. `curl /api/readyz` — وضعیت پایگاه‌داده و قطع‌کننده را می‌گوید.
 3. `data/alerts.log` — هر خطای مدیریت‌نشده با همان کد پیگیری اینجاست.
 4. اگر قطع‌کننده باز مانده: پنل → وضعیت سامانه → «بستن قطع‌کننده».
-5. اگر انتشار اخیر مقصر است: `ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh <id>` به یک `releases/<id>` با `SCHEMA_MIGRATIONS=22`. برای RC-2، به APP_SHA قدیمی RC-1 برنگردید مگر با اثبات سازگاری یا restore DB تأییدشده.
+5. اگر انتشار اخیر مقصر است، از **باندل خارجی** برگردید (نه `APP_REPO/ops/rollback.sh`):
+   ```bash
+   ENVNAME=production EXPECTED_SCHEMA=22 FORBID_GIT_SHA= \
+   APP_REPO=/opt/asa-physio \
+   GUARDS_PY=/opt/asa-physio-pin-bundle/production_pin_guards.py \
+   REQUIRE_BUNDLE_GUARDS=1 \
+     bash /opt/asa-physio-pin-bundle/rollback.sh <id>
+   ```
+   فقط `releases/<id>` با `SCHEMA_MIGRATIONS=22` (معمولاً `pre-rc2-live-…`). برای RC-2 به APP_SHA قدیمی RC-1 برنگردید مگر با اثبات سازگاری یا restore DB تأییدشده.
 
 ## وقتی درخواست نوبتی به کلینیک نرسید
 

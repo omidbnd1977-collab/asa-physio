@@ -259,13 +259,15 @@ rollback_after_install_failure() {
   fi
   log "attempting code-only rollback via pin bundle to ${SAFE_ROLLBACK_TARGET}"
   # Pre-live snapshot may carry a non-APP_SHA HEAD; do not apply RC-1 forbid here.
+  local rb_rc=0
   if run_bundle_rollback "$SAFE_ROLLBACK_TARGET"; then
     die "${reason}; rolled back code to ${SAFE_ROLLBACK_TARGET} (DB not restored)"
+  else
+    rb_rc=$?
+    echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} failed (exit=${rb_rc})" >&2
+    rollback_code_hint
+    die "${reason}; automatic rollback failed (exit=${rb_rc})"
   fi
-  local rb_rc=$?
-  echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} failed (exit=${rb_rc})" >&2
-  rollback_code_hint
-  die "${reason}; automatic rollback failed (exit=${rb_rc})"
 }
 
 # --- 2) Live pre-RC2 rollback snapshot (copy only; live paths unchanged) ---

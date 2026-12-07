@@ -302,8 +302,33 @@ def test_rollback_failure_and_post_rollback_health_failure_messages():
     deploy = DEPLOY_SH.read_text(encoding="utf-8")
     assert "automatic rollback failed (exit=" in deploy
     assert "run_bundle_rollback" in deploy
+    # Exit status of the failed rollback must be captured in the else branch.
+    fail_fn = deploy[deploy.index("rollback_after_install_failure()") :]
+    fail_fn = fail_fn[: fail_fn.index("\n}\n")]
+    assert "else" in fail_fn
+    assert "rb_rc=$?" in fail_fn
+    else_idx = fail_fn.index("else")
+    rb_idx = fail_fn.index("rb_rc=$?")
+    assert else_idx < rb_idx
     rb = ROLLBACK_SH.read_text(encoding="utf-8")
     assert "still unhealthy after rollback to $TARGET (readyz)" in rb
     assert "healthz failed after rollback to $TARGET" in rb
     # Distinct from install health failure path in deploy.
     assert "readyz/healthz/booking failed after restart" in deploy
+
+
+def test_runbook_broken_section_uses_pin_bundle_rollback_not_app_repo_ops():
+    runbook = (ROOT / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
+    section = runbook[runbook.index("## وقتی چیزی خراب شد") :]
+    # Truncate at next top-level section if present.
+    nxt = section.find("\n## ", 3)
+    if nxt != -1:
+        section = section[:nxt]
+    assert "ops/asa-physio-pin-bundle/rollback.sh" in section or (
+        "/opt/asa-physio-pin-bundle/rollback.sh" in section
+    )
+    assert "GUARDS_PY=/opt/asa-physio-pin-bundle/production_pin_guards.py" in section
+    assert "REQUIRE_BUNDLE_GUARDS=1" in section
+    assert "APP_REPO=/opt/asa-physio" in section
+    assert "ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh" not in section
+    assert "ops/rollback.sh <id>" not in section
