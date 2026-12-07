@@ -15,6 +15,7 @@ RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
 EXTRACT_PATH = "ops/extract_production_pin_bundle.sh"
 GUARDS_PATH = "ops/production_pin_guards.py"
+ROLLBACK_PATH = "ops/rollback.sh"
 
 PINNED_CHECKSUMS = {
     "migrations/0018_patient_sms_consent.sql": (
@@ -76,7 +77,7 @@ def script_sha() -> str:
     """SCRIPT_SHA is HEAD when it carries pin tooling and descends from APP_SHA."""
     head = _git("rev-parse", "HEAD")
     _require_app_sha_ancestor_of(head)
-    for rel in (SCRIPT_PATH, EXTRACT_PATH, GUARDS_PATH):
+    for rel in (SCRIPT_PATH, EXTRACT_PATH, GUARDS_PATH, ROLLBACK_PATH):
         _git("cat-file", "-e", f"{head}:{rel}")
     return head
 
@@ -118,6 +119,7 @@ def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
     for rel, name in (
         (SCRIPT_PATH, "deploy_production_pin.sh"),
         (GUARDS_PATH, "production_pin_guards.py"),
+        (ROLLBACK_PATH, "rollback.sh"),
         (EXTRACT_PATH, "extract_production_pin_bundle.sh"),
     ):
         out = bundle / name
@@ -127,6 +129,20 @@ def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
         actual = _git("hash-object", str(out))
         assert actual == expected, rel
         assert hashlib.sha256(blob).hexdigest() == hashlib.sha256(out.read_bytes()).hexdigest()
+
+
+def test_extract_script_requires_and_records_rollback_blob():
+    extract = (ROOT / EXTRACT_PATH).read_text(encoding="utf-8")
+    assert 'ROLLBACK_PATH="ops/rollback.sh"' in extract
+    assert "ROLLBACK_BLOB=" in extract
+    assert "rollback=$OUT_ROLLBACK" in extract
+    deploy = (ROOT / SCRIPT_PATH).read_text(encoding="utf-8")
+    assert 'ROLLBACK_RELPATH="ops/rollback.sh"' in deploy
+    assert 'verify_blob "$ROLLBACK_RELPATH" "$ROLLBACK_SH"' in deploy
+    assert 'bash "$ROLLBACK_SH"' in deploy
+    assert "REQUIRE_BUNDLE_GUARDS=1" in deploy
+    # Must not invoke in-tree relative ops/rollback.sh for automatic rollback.
+    assert 'ops/rollback.sh "$SAFE_ROLLBACK_TARGET"' not in deploy
 
 
 def test_script_requires_descendant_relationship(script_sha: str):

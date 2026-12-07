@@ -203,6 +203,10 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "rsync -a --delete" in text
     assert "systemctl restart" in text
     assert "rollback_after_install_failure" in text
+    assert "run_bundle_rollback" in text
+    assert "ROLLBACK_SH=" in text
+    assert "REQUIRE_BUNDLE_GUARDS=1" in text
+    assert 'verify_blob "$ROLLBACK_RELPATH" "$ROLLBACK_SH"' in text
     # Stage tests before live install.
     stage_idx = text.index("stage checks: ruff + pytest")
     install_idx = text.index("install staged release into live WorkingDirectory")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,12 @@ def test_deploy_script_rollbacks_on_post_install_failures():
     assert "DB not restored" in text
     assert "SAFE_ROLLBACK_TARGET" in text
     assert "pre-rc2-live-" in text
+    assert "run_bundle_rollback" in text
+    assert "automatic rollback failed" in text
+    assert 'bash "$ROLLBACK_SH"' in text
+    assert "REQUIRE_BUNDLE_GUARDS=1" in text
+    # Must not call in-tree relative rollback for the automatic path.
+    assert 'ops/rollback.sh "$SAFE_ROLLBACK_TARGET"' not in text
     # Stage failure must not start live install.
     assert "LIVE_INSTALL_STARTED=0" in text or "LIVE_INSTALL_STARTED=0" in text
     assert "stage ruff/pytest failed — aborting before live install" in text
@@ -204,3 +211,99 @@ def test_is_install_noise_cases(rel: Path, noise: bool):
     from ops.production_pin_guards import is_install_noise
 
     assert is_install_noise(rel) is noise
+
+
+def test_bundle_rollback_never_executes_old_app_repo_rollback(tmp_path: Path):
+    """Even if APP_REPO/ops/rollback.sh is a trap, pin-style invocation uses the bundle copy."""
+    app = tmp_path / "opt-asa-physio"
+    bundle = tmp_path / "opt-asa-physio-pin-bundle"
+    (app / "ops").mkdir(parents=True)
+    bundle.mkdir(parents=True)
+
+    trap = app / "ops" / "rollback.sh"
+    trap.write_text(
+        '#!/usr/bin/env bash\necho TRAP_OLD_APP_ROLLBACK > "$(dirname "$0")/../TRAP_RAN"\nexit 99\n',
+        encoding="utf-8",
+    )
+    trap.chmod(0o755)
+
+    good = bundle / "rollback.sh"
+    good.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        ': "${APP_REPO:?}"\n'
+        ': "${GUARDS_PY:?}"\n'
+        'echo "bundle_ok app=$APP_REPO guards=$GUARDS_PY" > "$APP_REPO/BUNDLE_RAN"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    good.chmod(0o755)
+    (bundle / "production_pin_guards.py").write_text("# stub\n", encoding="utf-8")
+
+    # Same invocation shape as deploy_production_pin.sh run_bundle_rollback.
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "ENVNAME=production EXPECTED_SCHEMA=22 FORBID_GIT_SHA= "
+            'APP_REPO="$1" GUARDS_PY="$2" REQUIRE_BUNDLE_GUARDS=1 '
+            'bash "$3" pre-rc2-live-demo',
+            "_",
+            str(app),
+            str(bundle / "production_pin_guards.py"),
+            str(good),
+        ],
+        cwd=str(app),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert (app / "BUNDLE_RAN").is_file()
+    assert not (app / "TRAP_RAN").exists()
+
+
+def test_require_bundle_guards_rejects_in_tree_rollback_script(tmp_path: Path):
+    """REQUIRE_BUNDLE_GUARDS=1 must refuse when rollback script path is inside APP_REPO."""
+    app = tmp_path / "app"
+    (app / "ops").mkdir(parents=True)
+    # Minimal script that sources the real REQUIRE_BUNDLE_GUARDS check by running
+    # the real rollback entry preamble via a thin wrapper copying the guard logic.
+    rb = app / "ops" / "rollback.sh"
+    rb.write_text(ROLLBACK_SH.read_text(encoding="utf-8"), encoding="utf-8")
+    rb.chmod(0o755)
+    shutil.copy2(GUARDS, app / "ops" / "production_pin_guards.py")
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "APP_REPO": str(app),
+            "GUARDS_PY": str(app / "ops" / "production_pin_guards.py"),
+            "REQUIRE_BUNDLE_GUARDS": "1",
+            "ENVNAME": "production",
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(rb), "missing-release"],
+        cwd=str(app),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    combined = proc.stderr + proc.stdout
+    assert "REQUIRE_BUNDLE_GUARDS set but" in combined
+    assert "inside APP_REPO" in combined
+
+
+def test_rollback_failure_and_post_rollback_health_failure_messages():
+    """Deploy/rollback contracts for failed rollback and failed health after rollback."""
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    assert "automatic rollback failed (exit=" in deploy
+    assert "run_bundle_rollback" in deploy
+    rb = ROLLBACK_SH.read_text(encoding="utf-8")
+    assert "still unhealthy after rollback to $TARGET (readyz)" in rb
+    assert "healthz failed after rollback to $TARGET" in rb
+    # Distinct from install health failure path in deploy.
+    assert "readyz/healthz/booking failed after restart" in deploy

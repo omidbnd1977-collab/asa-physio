@@ -20,7 +20,7 @@ make serve                        # اجرا روی PORT
 | انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle → pre-rc2-live snapshot (schema 22) → git archive/stage → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
-| بازگشت به نسخه‌ی قبل | `ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh` — فقط release با `SCHEMA_MIGRATIONS=22`؛ Production با systemctl؛ بازگشت به کد RC-1 بدون اثبات سازگاری امن نیست |
+| بازگشت به نسخه‌ی قبل | از باندل: `APP_REPO=… GUARDS_PY=$PIN_BUNDLE_DIR/production_pin_guards.py bash $PIN_BUNDLE_DIR/rollback.sh <id>` — نه `ops/rollback.sh` داخل APP_REPO؛ فقط `SCHEMA_MIGRATIONS=22`؛ Production با systemctl |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
 | Promote روی Production | **اول توقف دستی سرویس** → بررسی restore آزمایشی → `--promote` → بررسی → **راه‌اندازی دستی سرویس**. Promote روی DB در حال استفاده ممنوع است؛ اسکریپت‌ها stop/start نمی‌کنند. |

@@ -268,3 +268,8 @@ def test_rollback_script_uses_systemd_on_production_and_guards_schema():
     assert "SCHEMA_MIGRATIONS" in text
     assert "ops/serve.sh restart" in text  # non-production path retained
     assert "database was not restored" in text
+    assert 'APP_REPO="${APP_REPO:-}"' in text
+    assert 'GUARDS_PY="${GUARDS_PY:-}"' in text
+    assert "REQUIRE_BUNDLE_GUARDS" in text
+    assert "still unhealthy after rollback" in text
+    assert "healthz failed after rollback" in text

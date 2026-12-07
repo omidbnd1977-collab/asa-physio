@@ -42,6 +42,7 @@ CHECKSUM_0021="91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
 CHECKSUM_0022="1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 GUARDS_RELPATH="ops/production_pin_guards.py"
+ROLLBACK_RELPATH="ops/rollback.sh"
 UNIT_NAME="asa-physio"
 INSTALL_DIRS=(api migrations public)
 INSTALL_FILES=(build_static.py)
@@ -72,7 +73,13 @@ git -C "$APP_REPO" merge-base --is-ancestor "$REQUIRED_SHA" "$SCRIPT_SOURCE_SHA"
 SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
 BUNDLE_DIR="$(dirname "$SELF")"
 GUARDS_PY="$BUNDLE_DIR/production_pin_guards.py"
+ROLLBACK_SH="$BUNDLE_DIR/rollback.sh"
 [[ -f "$GUARDS_PY" ]] || die "missing $GUARDS_PY next to deploy script — re-extract the pin bundle"
+[[ -f "$ROLLBACK_SH" ]] || die "missing $ROLLBACK_SH next to deploy script — re-extract the pin bundle"
+# Pin tooling must live outside APP_REPO so an old in-tree ops/rollback.sh is never used.
+case "$BUNDLE_DIR" in
+  "$APP_REPO"|"$APP_REPO"/*) die "pin bundle must not be inside APP_REPO ($APP_REPO)" ;;
+esac
 
 verify_blob() {
   local relpath="$1" file="$2"
@@ -87,6 +94,10 @@ verify_blob() {
 
 verify_blob "$SCRIPT_RELPATH" "$SELF"
 verify_blob "$GUARDS_RELPATH" "$GUARDS_PY"
+verify_blob "$ROLLBACK_RELPATH" "$ROLLBACK_SH"
+echo "   pin_bundle_dir=${BUNDLE_DIR}"
+echo "   pin_rollback=${ROLLBACK_SH}"
+echo "   pin_guards=${GUARDS_PY}"
 
 cd "$APP_REPO"
 
@@ -222,7 +233,21 @@ trap cleanup_stage EXIT
 rollback_code_hint() {
   echo "   code rollback (schema ${SAFE_ROLLBACK_SCHEMA} only; no automatic DB restore):" >&2
   echo "     ENVNAME=production EXPECTED_SCHEMA=${SAFE_ROLLBACK_SCHEMA} FORBID_GIT_SHA= \\" >&2
-  echo "       ops/rollback.sh ${SAFE_ROLLBACK_TARGET}" >&2
+  echo "     APP_REPO=${APP_REPO} GUARDS_PY=${GUARDS_PY} REQUIRE_BUNDLE_GUARDS=1 \\" >&2
+  echo "       bash ${ROLLBACK_SH} ${SAFE_ROLLBACK_TARGET}" >&2
+  echo "     # never use ${APP_REPO}/ops/rollback.sh (may be APP_SHA/RC-1 tooling)" >&2
+}
+
+run_bundle_rollback() {
+  local target="$1"
+  # Always the extracted SCRIPT_SOURCE_SHA rollback + guards — never APP_REPO/ops/*.
+  ENVNAME=production \
+  EXPECTED_SCHEMA="$SAFE_ROLLBACK_SCHEMA" \
+  FORBID_GIT_SHA= \
+  APP_REPO="$APP_REPO" \
+  GUARDS_PY="$GUARDS_PY" \
+  REQUIRE_BUNDLE_GUARDS=1 \
+    bash "$ROLLBACK_SH" "$target"
 }
 
 rollback_after_install_failure() {
@@ -232,16 +257,15 @@ rollback_after_install_failure() {
     rollback_code_hint
     die "${reason} (live install not started; no code rollback needed)"
   fi
-  log "attempting code-only rollback to initial snapshot ${SAFE_ROLLBACK_TARGET}"
+  log "attempting code-only rollback via pin bundle to ${SAFE_ROLLBACK_TARGET}"
   # Pre-live snapshot may carry a non-APP_SHA HEAD; do not apply RC-1 forbid here.
-  if ENVNAME=production EXPECTED_SCHEMA="$SAFE_ROLLBACK_SCHEMA" FORBID_GIT_SHA= \
-       GUARDS_PY="$GUARDS_PY" \
-       ops/rollback.sh "$SAFE_ROLLBACK_TARGET"; then
+  if run_bundle_rollback "$SAFE_ROLLBACK_TARGET"; then
     die "${reason}; rolled back code to ${SAFE_ROLLBACK_TARGET} (DB not restored)"
   fi
-  echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} also failed" >&2
+  local rb_rc=$?
+  echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} failed (exit=${rb_rc})" >&2
   rollback_code_hint
-  die "${reason}; automatic rollback failed"
+  die "${reason}; automatic rollback failed (exit=${rb_rc})"
 }
 
 # --- 2) Live pre-RC2 rollback snapshot (copy only; live paths unchanged) ---

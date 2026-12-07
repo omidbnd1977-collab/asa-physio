@@ -60,8 +60,11 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 
 `data/` (جز backup/preserve/stage)، `.env*`، backupها و سایر فایل‌های بیرون از چهار مسیر نصب دست‌نخورده می‌مانند؛ `git reset/clean/checkout/pull` اجرا نمی‌شود.
 
-اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل (اسکریپت +
-`production_pin_guards.py`) همان blobهای `SCRIPT_SOURCE_SHA` هستند. قبل از هر تغییر، SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود. ایمنی SMS از فایل unit +
+اسکریپت Deploy با `git hash-object` ثابت می‌کند فایل‌های باندل
+(`deploy_production_pin.sh` + `production_pin_guards.py` + `rollback.sh`) همان blobهای
+`SCRIPT_SOURCE_SHA` هستند. Rollback خودکار/دستی Production باید از همین باندل باشد، نه از
+`/opt/asa-physio/ops/rollback.sh` (که ممکن است ابزار APP_SHA/RC-1 باشد). قبل از هر تغییر،
+SHAی HEAD، تعداد مسیرهای dirty، و وضعیت سرویس `asa-physio` ثبت می‌شود. ایمنی SMS از فایل unit +
 `EnvironmentFile`ها ثابت می‌شود (`SMS_PROVIDER=webhook`، `NOTIFY_PROVIDER=webhook`،
 `REMINDER_BACKGROUND=0`). Restore DB بدون مجوز جدا انجام نمی‌شود.
 
@@ -73,17 +76,33 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 
 ## بازگشت کد پس از RC-2
 
+از **باندل خارجی SCRIPT_SHA** استفاده کنید (نه `ops/rollback.sh` داخل APP_REPO):
+
 ```bash
-ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh
-ENVNAME=production EXPECTED_SCHEMA=22 ops/rollback.sh <release-id>
+export APP_REPO=/opt/asa-physio
+export PIN_BUNDLE_DIR=/opt/asa-physio-pin-bundle
+export SCRIPT_SHA=<rc2-pin-tooling-commit>   # e.g. tip of PR #55
+
+# اگر باندل را ندارید، دوباره extract کنید (HEAD اپ عوض نمی‌شود):
+git -C "$APP_REPO" show "$SCRIPT_SHA:ops/extract_production_pin_bundle.sh" \
+  | APP_REPO="$APP_REPO" PIN_BUNDLE_DIR="$PIN_BUNDLE_DIR" SCRIPT_SHA="$SCRIPT_SHA" bash
+
+ENVNAME=production EXPECTED_SCHEMA=22 FORBID_GIT_SHA= \
+APP_REPO="$APP_REPO" \
+GUARDS_PY="$PIN_BUNDLE_DIR/production_pin_guards.py" \
+REQUIRE_BUNDLE_GUARDS=1 \
+  bash "$PIN_BUNDLE_DIR/rollback.sh" <release-id>
+# معمولاً: pre-rc2-live-<stamp>-<head> که پین قبل از نصب ساخته است
 ```
 
-روی Production، rollback:
+روی Production، rollback باندل:
 
+- با `APP_REPO` و `GUARDS_PY` صریح روی `/opt/asa-physio` کار می‌کند
 - مسیرهای زنده را قبل از جایگزینی در `data/local-preserve-rollback-<stamp>/` نگه می‌دارد
 - `api/` + `migrations/` + `public/` + `build_static.py` را از `releases/<id>/` نصب می‌کند
 - با `systemctl restart asa-physio` ری‌استارت می‌کند (نه `ops/serve.sh`)
-- فقط releaseهایی با `SCHEMA_MIGRATIONS=22` را می‌پذیرد و GIT_SHA پین RC-1 را رد می‌کند
+- فقط releaseهایی با `SCHEMA_MIGRATIONS=22` را می‌پذیرد (برای pre-rc2-live معمولاً `FORBID_GIT_SHA=` خالی)
+- اگر `readyz`/`healthz` بعد از rollback شکست بخورد، اسکریپت با خطا خارج می‌شود (DB restore نمی‌شود)
 - دیتابیس را restore نمی‌کند
 
 `CURRENT_RELEASE` نسخه‌ی فعال را دارد. مسیر پین Releaseهای قدیمی را prune نمی‌کند.
@@ -95,7 +114,7 @@ Break-glass (فقط با تأیید صریح): `FORCE_INCOMPATIBLE_ROLLBACK=YES`
 - بازگشت کد، **migration را برنمی‌گرداند**. بعد از اعمال `0020`…`0022`، اسکیما روی ۲۲ می‌ماند.
 - **Rollback امن مفروض:** فقط به یک `releases/<id>` با `SCHEMA_MIGRATIONS=22` (نسل RC-2).
 - **Rollback به کد RC-1 (`39bfa4d3…`) پس از migrateهای RC-2 امن فرض نمی‌شود** مگر با اثبات سازگاری جدا. بدون آن اثبات، فقط restore DB از backup پیش از migrate با مجوز جدا مجاز است.
-- اگر `readyz` بعد از restart شکست خورد: پین در صورت وجود previous release سازگار، rollback کد را امتحان می‌کند؛ در غیر این صورت دستور دستی بالا. DB restore فقط با تأیید صریح و توقف دستی سرویس (`docs/BACKUP-RESTORE.md`).
+- اگر `readyz` بعد از restart شکست خورد: پین با `bash $PIN_BUNDLE_DIR/rollback.sh` به `pre-rc2-live-…` برمی‌گردد؛ اگر خود rollback یا health بعد از آن شکست بخورد، deploy با خطا می‌ایستد (بدون DB restore). دستور دستی همان باندل بالاست.
 
 ## این مسیر واقعاً استفاده شده است
 

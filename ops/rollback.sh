@@ -1,27 +1,67 @@
 #!/usr/bin/env bash
 # Layer 05 — code-only rollback into the live WorkingDirectory.
-#   ENVNAME=production ops/rollback.sh            -> previous release
-#   ENVNAME=production ops/rollback.sh <release>  -> a specific release
 #
-# Production (systemd): installs api/migrations/public/build_static.py from the
-# release snapshot, then `systemctl restart asa-physio`.
-# Staging/drill: same install, then ops/serve.sh restart.
+# Pin-bundle (Production RC-2) — prefer this form so APP_REPO tooling is never used:
+#   ENVNAME=production EXPECTED_SCHEMA=22 \
+#   APP_REPO=/opt/asa-physio \
+#   GUARDS_PY=/opt/asa-physio-pin-bundle/production_pin_guards.py \
+#     bash /opt/asa-physio-pin-bundle/rollback.sh <release-id>
 #
-# Never restores the database. After RC-2 migrate, only releases marked
-# SCHEMA_MIGRATIONS=22 (EXPECTED_SCHEMA) are accepted unless
-# FORCE_INCOMPATIBLE_ROLLBACK=YES (explicit break-glass).
+# Legacy in-tree (staging/drill):
+#   ENVNAME=staging ops/rollback.sh [<release>]
+#
+# Production restart: systemctl restart asa-physio (not ops/serve.sh).
+# Never restores the database. After RC-2, only SCHEMA_MIGRATIONS=22 releases
+# are accepted unless FORCE_INCOMPATIBLE_ROLLBACK=YES.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+die() { echo "✘ $*" >&2; exit 1; }
+log() { echo "▸ $*"; }
+
+SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+BUNDLE_OR_OPS_DIR="$(dirname "$SELF")"
+
+APP_REPO="${APP_REPO:-}"
+if [[ -z "$APP_REPO" ]]; then
+  # In-tree layout: …/APP_REPO/ops/rollback.sh
+  APP_REPO="$(cd "$BUNDLE_OR_OPS_DIR/.." && pwd -P)"
+else
+  [[ -d "$APP_REPO" ]] || die "APP_REPO is not a directory: $APP_REPO"
+  APP_REPO="$(cd "$APP_REPO" && pwd -P)"
+fi
+
+GUARDS_PY="${GUARDS_PY:-}"
+if [[ -z "$GUARDS_PY" ]]; then
+  if [[ -f "$BUNDLE_OR_OPS_DIR/production_pin_guards.py" ]]; then
+    GUARDS_PY="$BUNDLE_OR_OPS_DIR/production_pin_guards.py"
+  else
+    GUARDS_PY="$APP_REPO/ops/production_pin_guards.py"
+  fi
+fi
+[[ -f "$GUARDS_PY" ]] || die "missing GUARDS_PY: $GUARDS_PY"
+GUARDS_PY="$(cd "$(dirname "$GUARDS_PY")" && pwd -P)/$(basename "$GUARDS_PY")"
+
+# Refuse accidentally running an in-tree rollback when the caller intended the pin bundle.
+# Deploy always sets both APP_REPO and GUARDS_PY to the external bundle paths.
+if [[ -n "${REQUIRE_BUNDLE_GUARDS:-}" ]]; then
+  case "$GUARDS_PY" in
+    "$APP_REPO"/*) die "REQUIRE_BUNDLE_GUARDS set but GUARDS_PY is inside APP_REPO: $GUARDS_PY" ;;
+  esac
+  case "$SELF" in
+    "$APP_REPO"/*) die "REQUIRE_BUNDLE_GUARDS set but rollback script is inside APP_REPO: $SELF" ;;
+  esac
+fi
+
+cd "$APP_REPO"
+echo "   rollback_app_repo=${APP_REPO}"
+echo "   rollback_script=${SELF}"
+echo "   rollback_guards=${GUARDS_PY}"
 
 ENVNAME="${ENVNAME:-staging}"
 UNIT_NAME="${UNIT_NAME:-asa-physio}"
 EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-22}"
 FORBID_GIT_SHA="${FORBID_GIT_SHA:-39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635}"
 FORCE_INCOMPATIBLE_ROLLBACK="${FORCE_INCOMPATIBLE_ROLLBACK:-}"
-GUARDS_PY="${GUARDS_PY:-ops/production_pin_guards.py}"
-
-die() { echo "✘ $*" >&2; exit 1; }
-log() { echo "▸ $*"; }
 
 CUR="$(cat CURRENT_RELEASE 2>/dev/null || echo '')"
 TARGET="${1:-}"
@@ -33,16 +73,11 @@ RELDIR="releases/$TARGET"
 
 command -v rsync >/dev/null 2>&1 || die "rsync required for rollback install"
 
-if [[ ! -f "$GUARDS_PY" ]]; then
-  die "missing $GUARDS_PY — cannot prove schema-compatible rollback"
-fi
-
 if [[ "$FORCE_INCOMPATIBLE_ROLLBACK" == "YES" ]]; then
   echo "⚠ FORCE_INCOMPATIBLE_ROLLBACK=YES — skipping schema/GIT_SHA guards" >&2
   python3 "$GUARDS_PY" verify-release "$RELDIR" \
     || die "release snapshot incomplete: $RELDIR"
 elif [[ -f "$RELDIR/SCHEMA_MIGRATIONS" || "$ENVNAME" == "production" ]]; then
-  # Production always requires the marker; any release that has it is checked.
   FORBID_ARGS=()
   if [[ -n "$FORBID_GIT_SHA" ]]; then
     FORBID_ARGS=(--forbid-git-sha "$FORBID_GIT_SHA")
@@ -75,21 +110,18 @@ RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --e
 
 log "install release $TARGET into live WorkingDirectory"
 echo "rolling back: ${CUR:-<none>} -> $TARGET"
-# Preserve non-noise extras that would be deleted, then rsync --delete (noise excluded).
-if [[ -f "$GUARDS_PY" ]]; then
-  mapfile -t RB_EXTRAS < <(
-    python3 "$GUARDS_PY" list-unexpected-live-files "$(pwd -P)" "$RELDIR" \
-      | sed '/^unexpected_count=/d'
-  )
-  if ((${#RB_EXTRAS[@]})); then
-    mkdir -p "$PRESERVE/unknown-extras"
-    echo "   preserving unexpected live files before rollback delete: ${#RB_EXTRAS[@]}"
-    for rel in "${RB_EXTRAS[@]}"; do
-      [[ -n "$rel" ]] || continue
-      mkdir -p "$PRESERVE/unknown-extras/$(dirname "$rel")"
-      rsync -a "$rel" "$PRESERVE/unknown-extras/$rel" || die "failed preserving $rel"
-    done
-  fi
+mapfile -t RB_EXTRAS < <(
+  python3 "$GUARDS_PY" list-unexpected-live-files "$(pwd -P)" "$RELDIR" \
+    | sed '/^unexpected_count=/d'
+)
+if ((${#RB_EXTRAS[@]})); then
+  mkdir -p "$PRESERVE/unknown-extras"
+  echo "   preserving unexpected live files before rollback delete: ${#RB_EXTRAS[@]}"
+  for rel in "${RB_EXTRAS[@]}"; do
+    [[ -n "$rel" ]] || continue
+    mkdir -p "$PRESERVE/unknown-extras/$(dirname "$rel")"
+    rsync -a "$rel" "$PRESERVE/unknown-extras/$rel" || die "failed preserving $rel"
+  done
 fi
 rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/" api/ || die "rollback install failed: api"
 rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/migrations/" migrations/ || die "rollback install failed: migrations"
@@ -113,7 +145,7 @@ fi
 
 sleep 2
 curl -fsS "http://127.0.0.1:${PORT}/api/readyz" >/dev/null \
-  || die "still unhealthy after rollback to $TARGET"
+  || die "still unhealthy after rollback to $TARGET (readyz)"
 curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null \
   || die "healthz failed after rollback to $TARGET"
 
