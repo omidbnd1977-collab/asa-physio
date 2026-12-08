@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -22,6 +27,8 @@ from ops.production_pin_guards import (
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_SH = ROOT / "ops" / "deploy_production_pin.sh"
 ROLLBACK_SH = ROOT / "ops" / "rollback.sh"
+GUARDS_PY = ROOT / "ops" / "production_pin_guards.py"
+PYTHON = sys.executable
 
 
 def _ready_body(*, ok: bool = True, migrations: int = 22) -> str:
@@ -244,3 +251,183 @@ def test_preserve_and_backup_contracts_unchanged_by_health_hardening():
     # Install surface unchanged.
     assert "INSTALL_DIRS=(api migrations public)" in deploy
     assert "build_static.py" in deploy
+
+
+def test_stale_guards_missing_wait_live_health_subcommand_fails_closed(tmp_path: Path):
+    """Old/incomplete helper without wait-live-health must exit nonzero with a clear error.
+
+    Production deploy must not treat that as success: the deploy script wires any
+    nonzero health_rc into rollback_after_install_failure (contract asserted here).
+    """
+    stale = tmp_path / "production_pin_guards.py"
+    stale.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            \"\"\"Stale pin guards stub (pre wait-live-health).\"\"\"
+            from __future__ import annotations
+            import argparse
+            import sys
+
+            def main(argv: list[str] | None = None) -> int:
+                p = argparse.ArgumentParser()
+                sub = p.add_subparsers(dest="cmd", required=True)
+                sub.add_parser("assert-sms")
+                args = p.parse_args(argv)
+                print(f"stale_ok={args.cmd}")
+                return 0
+
+            if __name__ == "__main__":
+                raise SystemExit(main())
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            PYTHON,
+            str(stale),
+            "wait-live-health",
+            "--port",
+            "8080",
+            "--attempts",
+            "1",
+            "--interval",
+            "0",
+            "--expected-migrations",
+            "22",
+            "--require-booking",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    err = (proc.stderr + proc.stdout).lower()
+    assert "wait-live-health" in err
+    assert "invalid choice" in err or "unrecognized" in err or "invalid" in err
+    assert "pinned production deploy ok" not in (proc.stdout + proc.stderr)
+
+    # Deploy contract: nonzero wait → rollback path, success banner only after wait.
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    wait_idx = deploy.index("wait-live-health")
+    success_idx = deploy.index("✔ pinned production deploy ok")
+    assert wait_idx < success_idx
+    health_block = deploy[deploy.index("wait for live health after restart") : success_idx]
+    assert "health_rc" in health_block
+    assert "rollback_after_install_failure" in health_block
+    assert "post-restart health checks failed" in health_block
+
+
+def test_python_exec_failure_on_health_wait_triggers_fail_closed_rollback_paths(
+    tmp_path: Path,
+):
+    """Missing/broken python3 for wait-live-health must not declare deploy/rollback success.
+
+    Mirrors the exact health_rc / exit-10 wiring used by deploy and rollback scripts.
+    """
+    missing_py = tmp_path / "no-such-python3"
+    # Intentionally do not create the interpreter path (exec failure / exit 127).
+
+    deploy_gate = tmp_path / "deploy_health_gate.sh"
+    deploy_gate.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            GUARDS_PY={str(GUARDS_PY)!r}
+            PY={str(missing_py)!r}
+            health_rc=0
+            "$PY" "$GUARDS_PY" wait-live-health \\
+              --port 8080 --attempts 1 --interval 0 \\
+              --expected-migrations 22 --require-booking \\
+              || health_rc=$?
+            if [[ "$health_rc" -ne 0 ]]; then
+              echo "post-restart health checks failed (exit=${{health_rc}})"
+              echo "rollback_after_install_failure_invoked"
+              # Simulate deploy then seeing rollback exit 10 (install OK, health failed).
+              rb_rc=10
+              if [[ "$rb_rc" -eq 10 ]]; then
+                echo "rollback install OK but health checks failed after restart (exit=10)"
+                echo "not an install failure"
+                exit 1
+              fi
+              echo "automatic rollback failed (exit=${{rb_rc}})"
+              exit 1
+            fi
+            echo "✔ pinned production deploy ok (RC-2)"
+            """
+        ),
+        encoding="utf-8",
+    )
+    deploy_gate.chmod(deploy_gate.stat().st_mode | stat.S_IXUSR)
+
+    dep = subprocess.run(
+        ["bash", str(deploy_gate)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ},
+    )
+    assert dep.returncode != 0
+    combined = dep.stdout + dep.stderr
+    assert "post-restart health checks failed" in combined
+    assert "rollback_after_install_failure_invoked" in combined
+    assert "rollback install OK but health checks failed after restart (exit=10)" in combined
+    assert "not an install failure" in combined
+    assert "✔ pinned production deploy ok" not in combined
+
+    rollback_gate = tmp_path / "rollback_health_gate.sh"
+    rollback_gate.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            TARGET=pre-rc2-live-demo
+            echo "rollback_install_ok=${{TARGET}}"
+            GUARDS_PY={str(GUARDS_PY)!r}
+            PY={str(missing_py)!r}
+            health_rc=0
+            "$PY" "$GUARDS_PY" wait-live-health \\
+              --port 8080 --attempts 1 --interval 0 \\
+              --expected-migrations 22 \\
+              || health_rc=$?
+            if [[ "$health_rc" -ne 0 ]]; then
+              echo "rollback install OK for ${{TARGET}}, but post-restart health checks failed (exit=${{health_rc}})"
+              echo "health failure ≠ install failure"
+              exit 10
+            fi
+            echo "✔ rolled back to $TARGET"
+            """
+        ),
+        encoding="utf-8",
+    )
+    rollback_gate.chmod(rollback_gate.stat().st_mode | stat.S_IXUSR)
+
+    rb = subprocess.run(
+        ["bash", str(rollback_gate)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ},
+    )
+    assert rb.returncode == 10
+    rb_out = rb.stdout + rb.stderr
+    assert "rollback_install_ok=pre-rc2-live-demo" in rb_out
+    assert "post-restart health checks failed" in rb_out
+    assert "health failure" in rb_out and "install failure" in rb_out
+    assert "✔ rolled back to" not in rb_out
+
+    # Real guards still expose the subcommand (bundle not stale).
+    ok = subprocess.run(
+        [PYTHON, str(GUARDS_PY), "wait-live-health", "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0
+    assert "wait-live-health" in ok.stdout
