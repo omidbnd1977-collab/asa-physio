@@ -110,9 +110,16 @@ RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --e
 
 log "install release $TARGET into live WorkingDirectory"
 echo "rolling back: ${CUR:-<none>} -> $TARGET"
+EXTRAS_OUTPUT=""
+if ! EXTRAS_OUTPUT="$(
+  python3 "$GUARDS_PY" list-unexpected-live-files "$(pwd -P)" "$RELDIR"
+)"; then
+  die "failed to detect unexpected live files — refusing rollback"
+fi
+
 mapfile -t RB_EXTRAS < <(
-  python3 "$GUARDS_PY" list-unexpected-live-files "$(pwd -P)" "$RELDIR" \
-    | sed '/^unexpected_count=/d'
+  printf '%s\n' "$EXTRAS_OUTPUT" |
+    sed '/^unexpected_count=/d'
 )
 if ((${#RB_EXTRAS[@]})); then
   mkdir -p "$PRESERVE/unknown-extras"

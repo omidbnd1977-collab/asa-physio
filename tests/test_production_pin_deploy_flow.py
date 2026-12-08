@@ -406,6 +406,109 @@ def test_extras_enumeration_python_failure_is_fail_closed(tmp_path: Path):
     assert "INSTALL_REACHED=1" not in combined
 
 
+def test_rollback_extras_enumeration_python_failure_is_fail_closed(tmp_path: Path):
+    """If list-unexpected-live-files exits nonzero, rollback must die before rsync --delete.
+
+    Extracts the real extras-detection block from rollback.sh and runs it with a stub
+    ``python3`` that fails, proving die fires and destructive install is not reached.
+    """
+    import stat
+    import textwrap
+
+    rollback = ROLLBACK_SH.read_text(encoding="utf-8")
+    start = rollback.index('EXTRAS_OUTPUT=""')
+    # Scope to the install path (second EXTRAS_OUTPUT would be unexpected).
+    end = rollback.index(
+        'rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/" api/',
+        start,
+    )
+    extras_block = rollback[start:end]
+    assert "failed to detect unexpected live files — refusing rollback" in extras_block
+    assert "if ! EXTRAS_OUTPUT=" in extras_block
+    assert "rsync -a --delete" not in extras_block
+    assert extras_block.count('EXTRAS_OUTPUT=""') == 1
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    failing_py = bin_dir / "python3"
+    failing_py.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            echo "simulated list-unexpected-live-files failure" >&2
+            exit 2
+            """
+        ),
+        encoding="utf-8",
+    )
+    failing_py.chmod(failing_py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    # Trap any accidental --delete so a harness mistake cannot pretend success.
+    stub_rsync = bin_dir / "rsync"
+    stub_rsync.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            for arg in "$@"; do
+              if [[ "$arg" == "--delete" ]]; then
+                echo "rsync_delete_executed" >&2
+                exit 99
+              fi
+            done
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    stub_rsync.chmod(stub_rsync.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    preserve = tmp_path / "preserve"
+    preserve.mkdir()
+    reldir = tmp_path / "reldir"
+    reldir.mkdir()
+
+    harness = tmp_path / "rollback_extras_gate.sh"
+    header = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        export PATH={str(bin_dir)!r}:"$PATH"
+        die() {{ echo "✘ $*" >&2; exit 1; }}
+        log() {{ echo "▸ $*"; }}
+        PRESERVE={str(preserve)!r}
+        RELDIR={str(reldir)!r}
+        GUARDS_PY=/dev/null
+        RSYNC_DELETE_REACHED=0
+        """
+    )
+    footer = textwrap.dedent(
+        """\
+        RSYNC_DELETE_REACHED=1
+        echo "rsync_delete_started"
+        rsync -a --delete "$RELDIR/api/" api/
+        """
+    )
+    # Concatenate (not f-string) so bash ${#RB_EXTRAS[@]} braces are preserved.
+    harness.write_text(header + extras_block + footer, encoding="utf-8")
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ},
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "failed to detect unexpected live files — refusing rollback" in combined
+    assert "simulated list-unexpected-live-files failure" in combined
+    assert "rsync_delete_started" not in combined
+    assert "rsync_delete_executed" not in combined
+    assert "RSYNC_DELETE_REACHED=1" not in combined
+
+
 def test_runbook_broken_section_uses_pin_bundle_rollback_not_app_repo_ops():
     runbook = (ROOT / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
     section = runbook[runbook.index("## وقتی چیزی خراب شد") :]
