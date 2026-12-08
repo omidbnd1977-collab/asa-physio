@@ -132,6 +132,8 @@ python3 "$GUARDS_PY" verify-live-install "$(pwd -P)" "$RELDIR" \
   || die "live tree does not match rollback release"
 
 echo "$TARGET" > CURRENT_RELEASE
+echo "rollback_install_ok=${TARGET}"
+echo "   note: code install verified; health checks follow after restart (separate outcome)"
 
 PORT="${PORT:-8080}"
 if [[ "$ENVNAME" == "production" || "${ROLLBACK_SYSTEMD:-}" == "1" ]]; then
@@ -143,11 +145,23 @@ else
   ops/serve.sh restart "$ENVNAME"
 fi
 
-sleep 2
-curl -fsS "http://127.0.0.1:${PORT}/api/readyz" >/dev/null \
-  || die "still unhealthy after rollback to $TARGET (readyz)"
-curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null \
-  || die "healthz failed after rollback to $TARGET"
+# Fail-closed health wait (40 × 0.5s). Exit 10 = install OK but health timed out —
+# deploy must not describe that as a rollback *install* failure.
+log "wait for live health after rollback restart (readyz+migrations+healthz; max 40×0.5s)"
+health_rc=0
+python3 "$GUARDS_PY" wait-live-health \
+  --port "$PORT" \
+  --attempts 40 \
+  --interval 0.5 \
+  --expected-migrations "$EXPECTED_SCHEMA" \
+  || health_rc=$?
+if [[ "$health_rc" -ne 0 ]]; then
+  echo "✘ rollback install OK for ${TARGET}, but post-restart health checks failed (exit=${health_rc})" >&2
+  echo "   note: code is already at ${TARGET}; health failure ≠ install failure" >&2
+  echo "   preserve=${PRESERVE}" >&2
+  echo "   note: database was not restored; schema remains as-is" >&2
+  exit 10
+fi
 
 echo "✔ rolled back to $TARGET"
 echo "   preserve=${PRESERVE}"

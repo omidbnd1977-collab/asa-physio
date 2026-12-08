@@ -55,8 +55,11 @@ SCRIPT_SOURCE_SHA="$SCRIPT_SHA" \
 5. snapshot RC-2 را در `releases/<id>/` می‌نویسد (`SCHEMA_MIGRATIONS=22`).
 6. مسیرهای زنده + فایل‌های واقعیِ خارج از payload را صریحاً در `data/local-preserve-<id>/` نگه می‌دارد (`__pycache__`/`*.pyc` در verify نادیده؛ فایل ناشناخته بی‌صدا حذف نمی‌شود).
 7. فقط این‌ها را در مسیر اصلی نصب می‌کند: `api/`، `migrations/`، `public/`، `build_static.py`.
-8. پس از `verify-live-install`: migrate allowlist → **فقط** `systemctl restart asa-physio` → `readyz` / `healthz` / `/booking`.
+8. پس از `verify-live-install`: migrate allowlist → **فقط** `systemctl restart asa-physio` →
+   `wait-live-health` (حداکثر ۴۰ تلاش × ۰.۵s برای `readyz` + migrations + `healthz` + `/booking`).
 9. شکست هر مرحلهٔ پس از شروع نصب → rollback کد به `pre-rc2-live-…` (بدون DB restore).
+   اگر نصب rollback موفق باشد ولی health بعد از restart timeout شود، پیام جدا
+   (`exit=10`) است و نباید با شکست نصب اشتباه گرفته شود.
 
 `data/` (جز backup/preserve/stage)، `.env*`، backupها و سایر فایل‌های بیرون از چهار مسیر نصب دست‌نخورده می‌مانند؛ `git reset/clean/checkout/pull` اجرا نمی‌شود.
 
