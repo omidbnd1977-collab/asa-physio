@@ -198,6 +198,28 @@ def test_rollback_script_preserves_extras_and_uses_systemctl_on_production():
     assert '"$ENVNAME" == "production"' in text
     assert "systemctl restart" in text
     assert "database was not restored" in text
+    # Fail-closed extras enumeration must precede any rsync --delete.
+    assert 'if ! EXTRAS_OUTPUT="$(' in text
+    assert "failed to detect unexpected live files — refusing rollback" in text
+    extras_idx = text.index('if ! EXTRAS_OUTPUT="$(')
+    delete_idx = text.index('rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/"')
+    assert extras_idx < delete_idx
+
+
+def _rollback_extras_block() -> str:
+    """Real extras-detection block from rollback.sh, ending before destructive rsync."""
+    rollback = ROLLBACK_SH.read_text(encoding="utf-8")
+    start = rollback.index('EXTRAS_OUTPUT=""')
+    end = rollback.index(
+        'rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/" api/',
+        start,
+    )
+    extras_block = rollback[start:end]
+    assert "failed to detect unexpected live files — refusing rollback" in extras_block
+    assert "if ! EXTRAS_OUTPUT=" in extras_block
+    assert "rsync -a --delete" not in extras_block
+    assert extras_block.count('EXTRAS_OUTPUT=""') == 1
+    return extras_block
 
 
 @pytest.mark.parametrize(
@@ -415,18 +437,7 @@ def test_rollback_extras_enumeration_python_failure_is_fail_closed(tmp_path: Pat
     import stat
     import textwrap
 
-    rollback = ROLLBACK_SH.read_text(encoding="utf-8")
-    start = rollback.index('EXTRAS_OUTPUT=""')
-    # Scope to the install path (second EXTRAS_OUTPUT would be unexpected).
-    end = rollback.index(
-        'rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$RELDIR/api/" api/',
-        start,
-    )
-    extras_block = rollback[start:end]
-    assert "failed to detect unexpected live files — refusing rollback" in extras_block
-    assert "if ! EXTRAS_OUTPUT=" in extras_block
-    assert "rsync -a --delete" not in extras_block
-    assert extras_block.count('EXTRAS_OUTPUT=""') == 1
+    extras_block = _rollback_extras_block()
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -466,6 +477,8 @@ def test_rollback_extras_enumeration_python_failure_is_fail_closed(tmp_path: Pat
     preserve.mkdir()
     reldir = tmp_path / "reldir"
     reldir.mkdir()
+    # Observable side effect: only written if control reaches the destructive path.
+    destructive_marker = tmp_path / "destructive_path.reached"
 
     harness = tmp_path / "rollback_extras_gate.sh"
     header = textwrap.dedent(
@@ -478,12 +491,12 @@ def test_rollback_extras_enumeration_python_failure_is_fail_closed(tmp_path: Pat
         PRESERVE={str(preserve)!r}
         RELDIR={str(reldir)!r}
         GUARDS_PY=/dev/null
-        RSYNC_DELETE_REACHED=0
+        DESTRUCTIVE_MARKER={str(destructive_marker)!r}
         """
     )
     footer = textwrap.dedent(
         """\
-        RSYNC_DELETE_REACHED=1
+        printf 'DESTRUCTIVE_PATH_REACHED\\n' >"$DESTRUCTIVE_MARKER"
         echo "rsync_delete_started"
         rsync -a --delete "$RELDIR/api/" api/
         """
@@ -506,7 +519,110 @@ def test_rollback_extras_enumeration_python_failure_is_fail_closed(tmp_path: Pat
     assert "simulated list-unexpected-live-files failure" in combined
     assert "rsync_delete_started" not in combined
     assert "rsync_delete_executed" not in combined
-    assert "RSYNC_DELETE_REACHED=1" not in combined
+    assert not destructive_marker.exists(), (
+        "destructive path marker was written — fail-closed gate did not abort before rsync --delete"
+    )
+
+
+def test_rollback_extras_enumeration_success_parses_paths(tmp_path: Path):
+    """Valid list-unexpected-live-files output is mapped into RB_EXTRAS (count line dropped)."""
+    import stat
+    import textwrap
+
+    extras_block = _rollback_extras_block()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ok_py = bin_dir / "python3"
+    ok_py.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            # Mimic production_pin_guards list-unexpected-live-files stdout.
+            printf '%s\\n' 'api/stray.py' 'public/notes.txt' 'unexpected_count=2'
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    ok_py.chmod(ok_py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    stub_rsync = bin_dir / "rsync"
+    stub_rsync.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            for arg in "$@"; do
+              if [[ "$arg" == "--delete" ]]; then
+                echo "rsync_delete_executed" >&2
+                exit 99
+              fi
+            done
+            # Preserve-copy path used by the extras loop (non-destructive).
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    stub_rsync.chmod(stub_rsync.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    preserve = tmp_path / "preserve"
+    preserve.mkdir()
+    reldir = tmp_path / "reldir"
+    reldir.mkdir()
+    # Files referenced by stub extras paths (rsync preserve source).
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "stray.py").write_text("# stray\n", encoding="utf-8")
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "notes.txt").write_text("notes\n", encoding="utf-8")
+
+    post_marker = tmp_path / "post_extras.ok"
+    harness = tmp_path / "rollback_extras_success.sh"
+    header = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        export PATH={str(bin_dir)!r}:"$PATH"
+        die() {{ echo "✘ $*" >&2; exit 1; }}
+        log() {{ echo "▸ $*"; }}
+        PRESERVE={str(preserve)!r}
+        RELDIR={str(reldir)!r}
+        GUARDS_PY=/dev/null
+        POST_MARKER={str(post_marker)!r}
+        """
+    )
+    footer = textwrap.dedent(
+        """\
+        echo "parsed_count=${#RB_EXTRAS[@]}"
+        printf 'parsed:%s\\n' "${RB_EXTRAS[@]}"
+        printf 'POST_EXTRAS_OK\\n' >"$POST_MARKER"
+        echo "post_extras_ok"
+        """
+    )
+    harness.write_text(header + extras_block + footer, encoding="utf-8")
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ},
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    assert "refusing rollback" not in combined
+    assert "parsed_count=2" in combined
+    assert "parsed:api/stray.py" in combined
+    assert "parsed:public/notes.txt" in combined
+    assert "unexpected_count=" not in "\n".join(
+        line for line in combined.splitlines() if line.startswith("parsed:")
+    )
+    assert "post_extras_ok" in combined
+    assert post_marker.read_text(encoding="utf-8") == "POST_EXTRAS_OK\n"
+    assert "rsync_delete_executed" not in combined
+    assert (preserve / "unknown-extras").is_dir()
 
 
 def test_runbook_broken_section_uses_pin_bundle_rollback_not_app_repo_ops():
