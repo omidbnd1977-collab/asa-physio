@@ -259,3 +259,68 @@ def test_failed_validation_does_not_delete_unrelated_paths(tmp_path: Path):
         )
     assert stage.is_dir()
     assert keep.read_text(encoding="utf-8") == "1"
+
+
+def test_assert_safe_pin_stage_rejects_empty_and_project_root(tmp_path: Path):
+    app = tmp_path / "app"
+    (app / "data").mkdir(parents=True)
+    with pytest.raises(ValueError):
+        assert_safe_pin_stage(app, "", release_id=VALID_REL)
+    with pytest.raises(ValueError, match="refused"):
+        assert_safe_pin_stage(app, ".", release_id=VALID_REL)
+    with pytest.raises(ValueError, match="refused"):
+        assert_safe_pin_stage(app, app, release_id=VALID_REL)
+    with pytest.raises(ValueError, match="refused"):
+        assert_safe_pin_stage(app, "data", release_id=VALID_REL)
+
+
+def test_assert_safe_pin_stage_rejects_lookalike_stage_names(tmp_path: Path):
+    app = tmp_path / "app"
+    (app / "data").mkdir(parents=True)
+    lookalikes = [
+        f"data/.pin-stage-{VALID_REL}-extra",
+        f"data/.pin-stage-{VALID_REL}.bak",
+        f"data/pin-stage-{VALID_REL}",
+        f"data/.pin-stage-{VALID_REL}/nested",
+    ]
+    for bad in lookalikes:
+        with pytest.raises((ValueError, RuntimeError)):
+            assert_safe_pin_stage(app, bad, release_id=VALID_REL)
+
+
+def test_assert_safe_pin_stage_rejects_app_repo_symlink(tmp_path: Path):
+    real_app = tmp_path / "real-app"
+    (real_app / "data").mkdir(parents=True)
+    linked = tmp_path / "linked-app"
+    linked.symlink_to(real_app)
+    with pytest.raises(RuntimeError, match="symlink"):
+        assert_safe_pin_stage(linked, f"data/.pin-stage-{VALID_REL}", release_id=VALID_REL)
+
+
+def test_remove_does_not_follow_child_symlink_outside_stage(tmp_path: Path):
+    """Child symlink inside STAGE must not cause outside deletion on remove."""
+    app = tmp_path / "app"
+    stage = app / "data" / f".pin-stage-{VALID_REL}"
+    stage.mkdir(parents=True)
+    outside = tmp_path / "outside-keep"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("keep-me", encoding="utf-8")
+    (stage / "leak").symlink_to(outside)
+    (stage / "normal.txt").write_text("x", encoding="utf-8")
+
+    assert remove_safe_pin_stage(app, f"data/.pin-stage-{VALID_REL}", release_id=VALID_REL)
+    assert not stage.exists()
+    assert secret.is_file()
+    assert secret.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_deploy_registers_cleanup_trap_only_after_stage_validation():
+    text = DEPLOY_SH.read_text(encoding="utf-8")
+    assert_rel = text.index("assert-release-id")
+    assert_stage = text.index("unsafe STAGE path — refusing deploy")
+    trap_idx = text.index("trap cleanup_stage EXIT")
+    assert assert_rel < assert_stage < trap_idx
+    # First assert-safe-stage invocation is before the trap.
+    first_safe = text.index("assert-safe-stage")
+    assert first_safe < trap_idx
