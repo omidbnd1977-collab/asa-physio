@@ -36,13 +36,32 @@ Two separate fail-closed surfaces (do not conflate them):
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ElevatedReader = Callable[[Path], str]
+HttpGetter = Callable[[str], tuple[int, str]]
+
+# Exit codes for wait-live-health (keep distinct for deploy/rollback messaging).
+EXIT_OK = 0
+EXIT_READYZ = 2
+EXIT_MIGRATIONS = 3
+EXIT_HEALTHZ = 4
+EXIT_BOOKING = 5
+# rollback.sh: code install succeeded but post-restart health timed out.
+EXIT_ROLLBACK_HEALTH = 10
+
+DEFAULT_HEALTH_ATTEMPTS = 40
+DEFAULT_HEALTH_INTERVAL_S = 0.5
 
 # Live systemd / EnvironmentFile effective values for Production pin preflight.
 REQUIRED_LIVE_SERVICE = {
@@ -564,6 +583,191 @@ def select_latest_ok_backup_bundle(backup_dir: Path) -> Path:
     return sorted(candidates, key=lambda p: p.name, reverse=True)[0]
 
 
+def http_get(url: str, *, timeout_s: float = 2.0) -> tuple[int, str]:
+    """GET ``url``; return ``(status_code, body_text)``. Network errors → status 0."""
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — loopback health only
+            body = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            body = ""
+        return int(exc.code), body
+    except Exception:  # noqa: BLE001 — connection refused / timeout while booting
+        return 0, ""
+
+
+@dataclass(frozen=True)
+class LiveHealthResult:
+    ok: bool
+    attempts_used: int
+    failed_check: str | None
+    readyz_ok: bool
+    migrations_ok: bool
+    healthz_ok: bool
+    booking_ok: bool
+    migrations_seen: int | None
+    exit_code: int
+
+
+def wait_live_health(
+    *,
+    base_url: str,
+    attempts: int = DEFAULT_HEALTH_ATTEMPTS,
+    interval_s: float = DEFAULT_HEALTH_INTERVAL_S,
+    expected_migrations: int | None = 22,
+    require_booking: bool = False,
+    getter: HttpGetter | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> LiveHealthResult:
+    """Poll live health endpoints with retry; report each check independently.
+
+    Fail-closed: returns ``ok=False`` if any required check never passes within
+    ``attempts``. Does not mutate service config. Never logs response bodies that
+    might contain secrets — only structured status fields.
+    """
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    if interval_s < 0:
+        raise ValueError("interval_s must be >= 0")
+    base = base_url.rstrip("/")
+    get = getter or http_get
+    sleep = sleeper or time.sleep
+
+    last_readyz = False
+    last_migrations = expected_migrations is None
+    last_healthz = False
+    last_booking = not require_booking
+    migrations_seen: int | None = None
+    failed: str | None = None
+    used = 0
+
+    for attempt in range(1, attempts + 1):
+        used = attempt
+        # --- readyz ---
+        code, body = get(f"{base}/api/readyz")
+        readyz_ok = False
+        migrations_ok = expected_migrations is None
+        if code == 200:
+            try:
+                data: dict[str, Any] = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                data = {}
+            readyz_ok = data.get("ok") is True
+            if expected_migrations is not None:
+                raw_m = None
+                db = data.get("db")
+                if isinstance(db, dict):
+                    raw_m = db.get("migrations")
+                if raw_m is None:
+                    raw_m = data.get("migrations")
+                try:
+                    migrations_seen = int(raw_m) if raw_m is not None else None
+                except (TypeError, ValueError):
+                    migrations_seen = None
+                migrations_ok = migrations_seen == expected_migrations
+        last_readyz = readyz_ok
+        last_migrations = migrations_ok
+        print(
+            f"health_attempt={attempt}/{attempts} check=readyz "
+            f"http={code} ok={str(readyz_ok).lower()} "
+            f"migrations_ok={str(migrations_ok).lower()}"
+            + (f" migrations={migrations_seen}" if migrations_seen is not None else "")
+        )
+
+        if not readyz_ok:
+            failed = "readyz"
+            if attempt < attempts:
+                sleep(interval_s)
+            continue
+        if expected_migrations is not None and not migrations_ok:
+            failed = "migrations"
+            if attempt < attempts:
+                sleep(interval_s)
+            continue
+
+        # --- healthz ---
+        h_code, _h_body = get(f"{base}/api/healthz")
+        healthz_ok = h_code == 200
+        last_healthz = healthz_ok
+        print(
+            f"health_attempt={attempt}/{attempts} check=healthz "
+            f"http={h_code} ok={str(healthz_ok).lower()}"
+        )
+        if not healthz_ok:
+            failed = "healthz"
+            if attempt < attempts:
+                sleep(interval_s)
+            continue
+
+        # --- booking (optional; deploy requires it) ---
+        if require_booking:
+            b_code, _b_body = get(f"{base}/booking")
+            booking_ok = b_code == 200
+            last_booking = booking_ok
+            print(
+                f"health_attempt={attempt}/{attempts} check=booking "
+                f"http={b_code} ok={str(booking_ok).lower()}"
+            )
+            if not booking_ok:
+                failed = "booking"
+                if attempt < attempts:
+                    sleep(interval_s)
+                continue
+        else:
+            last_booking = True
+            print(f"health_attempt={attempt}/{attempts} check=booking skipped=true")
+
+        print(
+            "health_ok=true "
+            f"attempts_used={used} "
+            f"readyz=true migrations=true healthz=true "
+            f"booking={'true' if require_booking else 'skipped'}"
+        )
+        return LiveHealthResult(
+            ok=True,
+            attempts_used=used,
+            failed_check=None,
+            readyz_ok=True,
+            migrations_ok=True,
+            healthz_ok=True,
+            booking_ok=True if require_booking else True,
+            migrations_seen=migrations_seen,
+            exit_code=EXIT_OK,
+        )
+
+    exit_map = {
+        "readyz": EXIT_READYZ,
+        "migrations": EXIT_MIGRATIONS,
+        "healthz": EXIT_HEALTHZ,
+        "booking": EXIT_BOOKING,
+    }
+    failed = failed or "readyz"
+    print(
+        "health_ok=false "
+        f"failed_check={failed} "
+        f"attempts_used={used} "
+        f"readyz={str(last_readyz).lower()} "
+        f"migrations={str(last_migrations).lower()} "
+        f"healthz={str(last_healthz).lower()} "
+        f"booking={str(last_booking).lower()}"
+    )
+    return LiveHealthResult(
+        ok=False,
+        attempts_used=used,
+        failed_check=failed,
+        readyz_ok=last_readyz,
+        migrations_ok=last_migrations,
+        healthz_ok=last_healthz,
+        booking_ok=last_booking,
+        migrations_seen=migrations_seen,
+        exit_code=exit_map.get(failed, EXIT_READYZ),
+    )
+
+
 def assert_backup_db_counts(
     bundle: Path,
     *,
@@ -703,6 +907,25 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_wait_live_health(args: argparse.Namespace) -> int:
+    base = args.base_url
+    if not base:
+        base = f"http://127.0.0.1:{args.port}"
+    expected: int | None
+    if args.skip_migrations_check:
+        expected = None
+    else:
+        expected = args.expected_migrations
+    result = wait_live_health(
+        base_url=base,
+        attempts=args.attempts,
+        interval_s=args.interval,
+        expected_migrations=expected,
+        require_booking=bool(args.require_booking),
+    )
+    return int(result.exit_code)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -810,6 +1033,51 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_cnt.add_argument("--schema-migrations", type=int, required=True)
     p_cnt.set_defaults(func=_cmd_assert_backup_counts)
+
+    p_wait = sub.add_parser(
+        "wait-live-health",
+        help="Retry readyz/healthz/(optional booking) after restart; fail-closed on timeout",
+    )
+    p_wait.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Loopback port (used when --base-url omitted)",
+    )
+    p_wait.add_argument(
+        "--base-url",
+        default="",
+        help="Override base URL (e.g. http://127.0.0.1:8080)",
+    )
+    p_wait.add_argument(
+        "--attempts",
+        type=int,
+        default=DEFAULT_HEALTH_ATTEMPTS,
+        help=f"Max poll attempts (default {DEFAULT_HEALTH_ATTEMPTS})",
+    )
+    p_wait.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_HEALTH_INTERVAL_S,
+        help=f"Seconds between attempts (default {DEFAULT_HEALTH_INTERVAL_S})",
+    )
+    p_wait.add_argument(
+        "--expected-migrations",
+        type=int,
+        default=DEFAULT_EXPECTED_SCHEMA,
+        help="Require readyz db.migrations == this value",
+    )
+    p_wait.add_argument(
+        "--skip-migrations-check",
+        action="store_true",
+        help="Do not require a specific migrations count",
+    )
+    p_wait.add_argument(
+        "--require-booking",
+        action="store_true",
+        help="Also require GET /booking == 200 (deploy path)",
+    )
+    p_wait.set_defaults(func=_cmd_wait_live_health)
 
     args = parser.parse_args(argv)
     try:

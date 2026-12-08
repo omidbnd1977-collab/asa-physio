@@ -264,7 +264,8 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "assert-backup-counts" in text
     assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in text
     assert "EXPECTED_MIG_COUNT=22" in text
-    assert "assert m==22" in text
+    assert "wait-live-health" in text
+    assert '--expected-migrations "$EXPECTED_MIG_COUNT"' in text
     assert "0023_appointment_documents.sql" in text  # explicit refuse guard
     assert "patients count changed" in text
     assert "appointments count changed" in text
@@ -306,5 +307,8 @@ def test_rollback_script_uses_systemd_on_production_and_guards_schema():
     assert 'APP_REPO="${APP_REPO:-}"' in text
     assert 'GUARDS_PY="${GUARDS_PY:-}"' in text
     assert "REQUIRE_BUNDLE_GUARDS" in text
-    assert "still unhealthy after rollback" in text
-    assert "healthz failed after rollback" in text
+    assert "wait-live-health" in text
+    assert "rollback_install_ok=" in text
+    assert "exit 10" in text
+    assert "still unhealthy after rollback" not in text
+    assert "healthz failed after rollback" not in text

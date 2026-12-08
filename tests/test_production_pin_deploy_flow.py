@@ -51,14 +51,16 @@ def test_deploy_script_rollbacks_on_post_install_failures():
         'rollback_after_install_failure "live tree does not match',
         'rollback_after_install_failure "migrate failed"',
         'rollback_after_install_failure "systemctl restart',
-        'rollback_after_install_failure "readyz/healthz/booking failed',
+        "post-restart health checks failed",
     ):
         assert needle in text
+    assert "wait-live-health" in text
     assert "DB not restored" in text
     assert "SAFE_ROLLBACK_TARGET" in text
     assert "pre-rc2-live-" in text
     assert "run_bundle_rollback" in text
     assert "automatic rollback failed" in text
+    assert "rollback install OK" in text
     assert 'bash "$ROLLBACK_SH"' in text
     assert "REQUIRE_BUNDLE_GUARDS=1" in text
     # Must not call in-tree relative rollback for the automatic path.
@@ -310,11 +312,15 @@ def test_rollback_failure_and_post_rollback_health_failure_messages():
     else_idx = fail_fn.index("else")
     rb_idx = fail_fn.index("rb_rc=$?")
     assert else_idx < rb_idx
+    assert '[[ "$rb_rc" -eq 10 ]]' in fail_fn
+    assert "rollback install OK" in fail_fn
     rb = ROLLBACK_SH.read_text(encoding="utf-8")
-    assert "still unhealthy after rollback to $TARGET (readyz)" in rb
-    assert "healthz failed after rollback to $TARGET" in rb
-    # Distinct from install health failure path in deploy.
-    assert "readyz/healthz/booking failed after restart" in deploy
+    assert "rollback_install_ok=" in rb
+    assert "wait-live-health" in rb
+    assert "exit 10" in rb
+    assert "still unhealthy after rollback to $TARGET (readyz)" not in rb
+    # Distinct post-restart health failure path in deploy (fail-closed).
+    assert "post-restart health checks failed" in deploy
 
 
 def test_runbook_broken_section_uses_pin_bundle_rollback_not_app_repo_ops():

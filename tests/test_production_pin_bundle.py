@@ -105,7 +105,8 @@ def test_script_sha_tooling_differs_from_app_tree_pin_constants(script_sha: str)
     assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in script_tooling
     assert "EXPECTED_MIG_COUNT=22" in script_tooling
     assert f'REQUIRED_SHA="{APP_SHA}"' in script_tooling
-    assert "assert m==22" in script_tooling
+    assert "wait-live-health" in script_tooling
+    assert '--expected-migrations "$EXPECTED_MIG_COUNT"' in script_tooling
     # APP pin commit predates this RC-2 tooling update (still RC-1 allowlist in-tree).
     if script_sha != APP_SHA:
         assert 'ALLOWED_MIG_VERSIONS="0018,0019"' in app_script

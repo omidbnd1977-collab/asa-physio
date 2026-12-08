@@ -261,11 +261,18 @@ rollback_after_install_failure() {
   fi
   log "attempting code-only rollback via pin bundle to ${SAFE_ROLLBACK_TARGET}"
   # Pre-live snapshot may carry a non-APP_SHA HEAD; do not apply RC-1 forbid here.
+  # Rollback exit 10 = code install OK, post-restart health timed out (not install failure).
   local rb_rc=0
   if run_bundle_rollback "$SAFE_ROLLBACK_TARGET"; then
     die "${reason}; rolled back code to ${SAFE_ROLLBACK_TARGET} (DB not restored)"
   else
     rb_rc=$?
+    if [[ "$rb_rc" -eq 10 ]]; then
+      echo "✘ rollback CODE installed to ${SAFE_ROLLBACK_TARGET}, but post-restart health checks failed (exit=10)" >&2
+      echo "   note: this is a health-check failure after successful rollback install — not an install failure" >&2
+      rollback_code_hint
+      die "${reason}; rollback install OK for ${SAFE_ROLLBACK_TARGET} but health checks failed after restart (exit=10; DB not restored)"
+    fi
     echo "✘ automatic rollback to ${SAFE_ROLLBACK_TARGET} failed (exit=${rb_rc})" >&2
     rollback_code_hint
     die "${reason}; automatic rollback failed (exit=${rb_rc})"
@@ -458,20 +465,21 @@ if ! sudo systemctl restart "$UNIT_NAME"; then
   rollback_after_install_failure "systemctl restart $UNIT_NAME failed"
 fi
 
-sleep 2
+# Fail-closed health wait: up to 40 × 0.5s (same budget as CI boot smoke). Separate
+# status lines for readyz / migrations / healthz / booking. Never treat timeout as success.
 PORT="${PORT:-8080}"
-health_ok=1
-READY="$(curl -fsS "http://127.0.0.1:${PORT}/api/readyz")" || health_ok=0
-if [[ "$health_ok" -eq 1 ]]; then
-  echo "$READY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; m=d.get("db",{}).get("migrations"); assert m==22, m' \
-    || health_ok=0
-fi
-curl -fsS "http://127.0.0.1:${PORT}/api/healthz" >/dev/null || health_ok=0
-curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT}/booking" | grep -qx 200 \
-  || health_ok=0
-
-if [[ "$health_ok" -ne 1 ]]; then
-  rollback_after_install_failure "readyz/healthz/booking failed after restart"
+log "wait for live health after restart (readyz+migrations+healthz+booking; max 40×0.5s)"
+health_rc=0
+python3 "$GUARDS_PY" wait-live-health \
+  --port "$PORT" \
+  --attempts 40 \
+  --interval 0.5 \
+  --expected-migrations "$EXPECTED_MIG_COUNT" \
+  --require-booking \
+  || health_rc=$?
+if [[ "$health_rc" -ne 0 ]]; then
+  rollback_after_install_failure \
+    "post-restart health checks failed (exit=${health_rc}; code install already done — see wait-live-health failed_check)"
 fi
 
 cleanup_stage
@@ -490,6 +498,6 @@ echo "   initial_rollback_target=${SAFE_ROLLBACK_TARGET}"
 echo "   preserve=${PRESERVE}"
 echo "   installed_paths=api/,migrations/,public/,build_static.py"
 echo "   stage_tests=ruff+pytest (before live install)"
-echo "   post_install_checks=migrate counts + systemctl restart + readyz/healthz/booking"
+echo "   post_install_checks=migrate counts + systemctl restart + wait-live-health(40×0.5s, booking)"
 echo "   note: live SMS/notify/reminder unchanged (SMS_PROVIDER=smsir, REMINDER_BACKGROUND=1, NOTIFY_PROVIDER=proven live); migrate child only used webhook/webhook/0 overlays"
 echo "   note: code rollback target is schema-${EXPECTED_MIG_COUNT} snapshot ${SAFE_ROLLBACK_TARGET}"
