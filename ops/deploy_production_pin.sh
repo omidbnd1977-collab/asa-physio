@@ -413,9 +413,16 @@ for f in "${INSTALL_FILES[@]}"; do
 done
 
 log "detect non-noise live files absent from stage (will not silent-delete)"
+EXTRAS_OUTPUT=""
+if ! EXTRAS_OUTPUT="$(
+  python3 "$GUARDS_PY" list-unexpected-live-files "$APP_REPO" "$STAGE"
+)"; then
+  die "failed to detect unexpected live files — refusing live install"
+fi
+
 mapfile -t LIVE_EXTRAS < <(
-  python3 "$GUARDS_PY" list-unexpected-live-files "$APP_REPO" "$STAGE" \
-    | sed '/^unexpected_count=/d'
+  printf '%s\n' "$EXTRAS_OUTPUT" |
+    sed '/^unexpected_count=/d'
 )
 if ((${#LIVE_EXTRAS[@]})); then
   echo "   unexpected_live_files=${#LIVE_EXTRAS[@]} (copying to ${PRESERVE}/unknown-extras/)"

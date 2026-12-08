@@ -323,6 +323,89 @@ def test_rollback_failure_and_post_rollback_health_failure_messages():
     assert "post-restart health checks failed" in deploy
 
 
+def test_extras_enumeration_python_failure_is_fail_closed(tmp_path: Path):
+    """If list-unexpected-live-files exits nonzero, deploy must die before install.
+
+    Extracts the real extras-detection block from deploy_production_pin.sh and runs it
+    with a stub ``python3`` that fails, proving die fires and install is not reached.
+    """
+    import stat
+    import textwrap
+
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    start = deploy.index(
+        'log "detect non-noise live files absent from stage (will not silent-delete)"'
+    )
+    end = deploy.index('log "install staged release into live WorkingDirectory"')
+    extras_block = deploy[start:end]
+    assert "failed to detect unexpected live files" in extras_block
+    assert "if ! EXTRAS_OUTPUT=" in extras_block
+    assert "LIVE_INSTALL_STARTED=1" not in extras_block
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    failing_py = bin_dir / "python3"
+    failing_py.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            echo "simulated list-unexpected-live-files failure" >&2
+            exit 2
+            """
+        ),
+        encoding="utf-8",
+    )
+    failing_py.chmod(failing_py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    app = tmp_path / "app"
+    stage = tmp_path / "stage"
+    preserve = tmp_path / "preserve"
+    app.mkdir()
+    stage.mkdir()
+    preserve.mkdir()
+
+    harness = tmp_path / "extras_gate.sh"
+    header = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        export PATH={str(bin_dir)!r}:"$PATH"
+        die() {{ echo "✘ $*" >&2; exit 1; }}
+        log() {{ echo "▸ $*"; }}
+        APP_REPO={str(app)!r}
+        STAGE={str(stage)!r}
+        PRESERVE={str(preserve)!r}
+        GUARDS_PY=/dev/null
+        INSTALL_REACHED=0
+        """
+    )
+    footer = textwrap.dedent(
+        """\
+        INSTALL_REACHED=1
+        echo "install_started"
+        """
+    )
+    # Concatenate (not f-string) so bash ${#LIVE_EXTRAS[@]} braces are preserved.
+    harness.write_text(header + extras_block + footer, encoding="utf-8")
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ},
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "failed to detect unexpected live files — refusing live install" in combined
+    assert "simulated list-unexpected-live-files failure" in combined
+    assert "install_started" not in combined
+    # Prove the post-block marker never ran (die aborted before footer).
+    assert "INSTALL_REACHED=1" not in combined
+
+
 def test_runbook_broken_section_uses_pin_bundle_rollback_not_app_repo_ops():
     runbook = (ROOT / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
     section = runbook[runbook.index("## وقتی چیزی خراب شد") :]
