@@ -84,11 +84,40 @@ jobs:
     needs: check
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: staging          # separate secrets, separate database, no customer data
     steps:
-      - uses: actions/checkout@v4
-      - name: Deploy
+      - name: Deploy over SSH
         env:
-          DEPLOY_HOST: ${{ secrets.STAGING_HOST }}
-          DEPLOY_KEY: ${{ secrets.STAGING_SSH_KEY }}
-        run: echo "ssh $DEPLOY_HOST 'cd /srv/asa && git pull && ops/deploy.sh staging'"
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          # Fail closed: never pretend deploy succeeded when secrets are missing.
+          if [ -z "${STAGING_HOST:-}" ] || [ -z "${STAGING_SSH_KEY:-}" ] || [ -z "${STAGING_KNOWN_HOSTS:-}" ]; then
+            echo "::error::staging environment requires STAGING_HOST, STAGING_SSH_KEY, and STAGING_KNOWN_HOSTS"
+            exit 1
+          fi
+
+          KEY_FILE="$(mktemp)"
+          HOSTS_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" "$HOSTS_FILE"' EXIT
+
+          # Do not echo secret values. Permission 600 on the private key.
+          umask 077
+          printf '%s\n' "$STAGING_SSH_KEY" >"$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$STAGING_KNOWN_HOSTS" >"$HOSTS_FILE"
+          chmod 644 "$HOSTS_FILE"
+
+          # StrictHostKeyChecking=yes + explicit known_hosts (no unverified host discovery).
+          # Remote exit codes propagate to this step.
+          ssh -i "$KEY_FILE" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOSTS_FILE" \
+            -o GlobalKnownHostsFile=/dev/null \
+            "$STAGING_HOST" \
+            "set -eu; cd /srv/asa; git fetch origin main; git pull --ff-only origin main; ops/deploy.sh staging"

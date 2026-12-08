@@ -13,6 +13,40 @@ make serve                        # اجرا روی PORT
 
 سایت روی `/` و پنل کارکنان روی `/admin`.
 
+## Deploy خودکار Staging از GitHub Actions
+
+Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push به `main`** و فقط بعد از موفقیت job `check` (`needs: check`) اجرا می‌شود. Production و مسیر پین Production از این job جدا هستند و اینجا deploy نمی‌شوند.
+
+### پیش‌نیاز سرور Staging
+
+- مسیر کد روی سرور: `/srv/asa` (کلون git با remote به همین مخزن).
+- فایل env محلی روی سرور: `.env.staging` (از روی `.env.example` ساخته و با `SECRET_KEY` و کانال تحویل پر شده باشد). این فایل در مخزن commit نمی‌شود.
+- دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
+- روی سرور: `git fetch`/`git pull --ff-only` روی `origin/main` و اجرای `ops/deploy.sh staging` باید بدون تعامل دستی ممکن باشد.
+
+### Secrets در GitHub Environment `staging`
+
+در Settings → Environments → **staging** این secretها لازم‌اند (نام‌ها دقیق):
+
+| Secret | مقدار |
+|---|---|
+| `STAGING_HOST` | قالب `user@host` (مثلاً `deploy@staging.example.com`) |
+| `STAGING_SSH_KEY` | کلید خصوصی SSH کامل (PEM/OpenSSH)؛ در workflow با permission `600` روی دیسک نوشته می‌شود |
+| `STAGING_KNOWN_HOSTS` | یک یا چند خط `known_hosts` معتبر برای همان host (الگوی استاندارد OpenSSH) |
+
+اگر هر کدام خالی باشد، job **fail** می‌شود و به deploy نمایشی برنمی‌گردد. Host key با `StrictHostKeyChecking=yes` و `UserKnownHostsFile` از روی `STAGING_KNOWN_HOSTS` چک می‌شود؛ `ssh-keyscan` بدون اعتبارسنجی مستقل استفاده نمی‌شود و secretها در لاگ چاپ نمی‌شوند.
+
+### آنچه روی سرور اجرا می‌شود
+
+```bash
+cd /srv/asa
+git fetch origin main
+git pull --ff-only origin main
+ops/deploy.sh staging
+```
+
+خروجی و کد خروج این دستورها به همان step در Actions منتقل می‌شوند.
+
 ## دستورهای روزمره
 
 | کار | دستور |
@@ -20,6 +54,7 @@ make serve                        # اجرا روی PORT
 | انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle → pre-rc2-live snapshot (schema 22) → git archive/stage → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
+| Deploy خودکار Staging (CI) | بعد از سبز شدن job `check` روی push به `main`، job `deploy to staging` با SSH واقعی به `/srv/asa` می‌رود (نه echo نمایشی) |
 | بازگشت به نسخه‌ی قبل | از باندل: `APP_REPO=… GUARDS_PY=$PIN_BUNDLE_DIR/production_pin_guards.py bash $PIN_BUNDLE_DIR/rollback.sh <id>` — نه `ops/rollback.sh` داخل APP_REPO؛ فقط `SCHEMA_MIGRATIONS=22`؛ Production با systemctl |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
