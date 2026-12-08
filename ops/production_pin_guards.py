@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +63,11 @@ EXIT_ROLLBACK_HEALTH = 10
 
 DEFAULT_HEALTH_ATTEMPTS = 40
 DEFAULT_HEALTH_INTERVAL_S = 0.5
+
+# Pin stage dirs live only under APP_REPO/data/.pin-stage-<release-id>/
+PIN_STAGE_NAME_PREFIX = ".pin-stage-"
+# REL from deploy: <UTC stamp>-<git short sha>, e.g. 20261208T070314Z-7db56b6
+RELEASE_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7,40}$")
 
 # Live systemd / EnvironmentFile effective values for Production pin preflight.
 REQUIRED_LIVE_SERVICE = {
@@ -768,6 +774,138 @@ def wait_live_health(
     )
 
 
+def validate_release_id(release_id: str) -> str:
+    """Fail closed unless ``release_id`` matches the pin deploy REL format."""
+    if not isinstance(release_id, str) or not release_id:
+        raise ValueError("release id must be a non-empty string")
+    if (
+        ".." in release_id
+        or "/" in release_id
+        or "\\" in release_id
+        or release_id.startswith(".")
+        or release_id.endswith(".")
+    ):
+        raise ValueError(f"release id contains unsafe path characters: {release_id!r}")
+    if not RELEASE_ID_RE.fullmatch(release_id):
+        raise ValueError(
+            f"invalid release id {release_id!r} "
+            "(expected <YYYYMMDDTHHMMSSZ>-<git-sha>, e.g. 20261208T070314Z-7db56b6)"
+        )
+    return release_id
+
+
+def pin_stage_relpath(release_id: str) -> str:
+    """Return the only allowed relative stage path for this release id."""
+    rid = validate_release_id(release_id)
+    return f"data/{PIN_STAGE_NAME_PREFIX}{rid}"
+
+
+def _refuse_if_symlink(path: Path, *, label: str) -> None:
+    if path.exists() or path.is_symlink():
+        if path.is_symlink():
+            raise RuntimeError(f"{label} must not be a symlink: {path}")
+
+
+def _assert_ancestors_not_symlinks(path: Path, *, stop_at: Path) -> None:
+    """Refuse if ``path`` or any ancestor down to ``stop_at`` is a symlink."""
+    stop_at = stop_at.resolve(strict=False)
+    cur = path
+    while True:
+        _refuse_if_symlink(cur, label="path component")
+        if cur.resolve(strict=False) == stop_at:
+            break
+        if cur.parent == cur:
+            raise RuntimeError(f"path escaped stop_at while checking symlinks: {path}")
+        cur = cur.parent
+
+
+def assert_safe_pin_stage(
+    app_repo: Path,
+    stage: str | Path,
+    *,
+    release_id: str,
+    must_exist: bool = False,
+) -> Path:
+    """Validate that ``stage`` is the pin stage dir for this op under ``app_repo/data``.
+
+    Enforces:
+    - release id format
+    - no absolute / ``..`` / mismatched path (only ``data/.pin-stage-<id>``)
+    - ``app_repo``, ``data``, and stage (if present) are not symlinks
+    - resolved stage path is exactly ``<app_repo>/data/.pin-stage-<id>``
+    """
+    rid = validate_release_id(release_id)
+    app_repo = Path(app_repo)
+    if not app_repo.is_absolute():
+        app_repo = app_repo.resolve(strict=False)
+    _refuse_if_symlink(app_repo, label="APP_REPO")
+    if not app_repo.is_dir():
+        raise FileNotFoundError(f"APP_REPO is not a directory: {app_repo}")
+
+    expected_rel = pin_stage_relpath(rid)
+    expected = (app_repo / expected_rel).resolve(strict=False)
+
+    raw = Path(stage)
+    # Reject absolute inputs that are not exactly the expected path, and any ".." .
+    stage_s = os.fspath(stage)
+    if ".." in Path(stage_s).parts:
+        raise ValueError(f"STAGE path must not contain '..': {stage_s!r}")
+    if raw.is_absolute():
+        candidate = raw.resolve(strict=False)
+    else:
+        candidate = (app_repo / raw).resolve(strict=False)
+
+    if candidate != expected:
+        raise ValueError(
+            f"STAGE path refused: got {candidate} expected exactly {expected} (release_id={rid!r})"
+        )
+
+    data_dir = app_repo / "data"
+    _refuse_if_symlink(data_dir, label="APP_REPO/data")
+    _assert_ancestors_not_symlinks(expected, stop_at=app_repo)
+
+    if data_dir.is_symlink():
+        raise RuntimeError(f"APP_REPO/data must not be a symlink: {data_dir}")
+
+    if expected.exists() or expected.is_symlink():
+        _refuse_if_symlink(expected, label="STAGE")
+        if not expected.is_dir():
+            raise RuntimeError(f"STAGE exists but is not a directory: {expected}")
+        resolved = expected.resolve(strict=True)
+        data_real = data_dir.resolve(strict=True)
+        if not str(resolved).startswith(str(data_real) + os.sep):
+            raise RuntimeError(f"STAGE real path escapes APP_REPO/data: {resolved}")
+        if resolved.name != f"{PIN_STAGE_NAME_PREFIX}{rid}":
+            raise RuntimeError(f"STAGE basename mismatch: {resolved.name}")
+        if resolved != expected:
+            raise RuntimeError(f"STAGE resolve mismatch: {resolved} vs {expected}")
+    elif must_exist:
+        raise FileNotFoundError(f"STAGE missing: {expected}")
+
+    return expected
+
+
+def remove_safe_pin_stage(
+    app_repo: Path,
+    stage: str | Path,
+    *,
+    release_id: str,
+) -> bool:
+    """Remove the validated pin stage directory only. Returns True if removed.
+
+    Never deletes when validation fails. Missing stage → False (no error).
+    """
+    import shutil
+
+    path = assert_safe_pin_stage(app_repo, stage, release_id=release_id, must_exist=False)
+    if not path.exists():
+        return False
+    # Re-validate immediately before delete.
+    path = assert_safe_pin_stage(app_repo, stage, release_id=release_id, must_exist=True)
+    shutil.rmtree(path)
+    return True
+
+
 def assert_backup_db_counts(
     bundle: Path,
     *,
@@ -926,6 +1064,34 @@ def _cmd_wait_live_health(args: argparse.Namespace) -> int:
     return int(result.exit_code)
 
 
+def _cmd_assert_release_id(args: argparse.Namespace) -> int:
+    rid = validate_release_id(args.release_id)
+    print(f"release_id_ok={rid}")
+    print(f"pin_stage_relpath={pin_stage_relpath(rid)}")
+    return 0
+
+
+def _cmd_assert_safe_stage(args: argparse.Namespace) -> int:
+    path = assert_safe_pin_stage(
+        Path(args.app_repo),
+        args.stage,
+        release_id=args.release_id,
+        must_exist=bool(args.must_exist),
+    )
+    print(f"stage_ok={path}")
+    return 0
+
+
+def _cmd_remove_safe_stage(args: argparse.Namespace) -> int:
+    removed = remove_safe_pin_stage(
+        Path(args.app_repo),
+        args.stage,
+        release_id=args.release_id,
+    )
+    print(f"stage_removed={str(removed).lower()}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1078,6 +1244,36 @@ def main(argv: list[str] | None = None) -> int:
         help="Also require GET /booking == 200 (deploy path)",
     )
     p_wait.set_defaults(func=_cmd_wait_live_health)
+
+    p_rid = sub.add_parser(
+        "assert-release-id",
+        help="Validate pin deploy REL / release id format (fail closed)",
+    )
+    p_rid.add_argument("release_id", help="Release id (e.g. 20261208T070314Z-7db56b6)")
+    p_rid.set_defaults(func=_cmd_assert_release_id)
+
+    p_stage = sub.add_parser(
+        "assert-safe-stage",
+        help="Refuse unsafe pin STAGE paths (traversal, absolute mismatch, symlinks)",
+    )
+    p_stage.add_argument("--app-repo", required=True, help="APP_REPO absolute path")
+    p_stage.add_argument("--stage", required=True, help="STAGE path (relative or absolute)")
+    p_stage.add_argument("--release-id", required=True, help="REL for this deploy op")
+    p_stage.add_argument(
+        "--must-exist",
+        action="store_true",
+        help="Require the stage directory to already exist",
+    )
+    p_stage.set_defaults(func=_cmd_assert_safe_stage)
+
+    p_rm = sub.add_parser(
+        "remove-safe-stage",
+        help="Delete only a validated pin STAGE under APP_REPO/data (never bare rm -rf)",
+    )
+    p_rm.add_argument("--app-repo", required=True, help="APP_REPO absolute path")
+    p_rm.add_argument("--stage", required=True, help="STAGE path (relative or absolute)")
+    p_rm.add_argument("--release-id", required=True, help="REL for this deploy op")
+    p_rm.set_defaults(func=_cmd_remove_safe_stage)
 
     args = parser.parse_args(argv)
     try:
