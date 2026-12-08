@@ -218,6 +218,8 @@ HEAD_SHORT="$(git rev-parse --short "$HEAD_SHA")"
 PRE_REL="pre-rc2-live-${STAMP}-${HEAD_SHORT}"
 PRE_RELDIR="releases/${PRE_REL}"
 REL="${STAMP}-$(git rev-parse --short "$REQUIRED_SHA")"
+python3 "$GUARDS_PY" assert-release-id "$REL" \
+  || die "invalid REL for pin stage/preserve paths — refusing deploy"
 RELDIR="releases/$REL"
 STAGE="data/.pin-stage-${REL}"
 PRESERVE="data/local-preserve-${REL}"
@@ -225,9 +227,16 @@ SAFE_ROLLBACK_TARGET="$PRE_REL"
 SAFE_ROLLBACK_SCHEMA="$EXPECTED_MIG_COUNT"
 LIVE_INSTALL_STARTED=0
 
+# Fail closed: STAGE must be exactly APP_REPO/data/.pin-stage-<REL> (no .., abs escape, symlink).
+python3 "$GUARDS_PY" assert-safe-stage \
+  --app-repo "$APP_REPO" --stage "$STAGE" --release-id "$REL" \
+  || die "unsafe STAGE path — refusing deploy"
+
 cleanup_stage() {
-  if [[ -d "$STAGE" ]]; then
-    rm -rf "$STAGE"
+  # Never delete STAGE via bare recursive rm. Validation failure leaves it for inspection.
+  if ! python3 "$GUARDS_PY" remove-safe-stage \
+    --app-repo "$APP_REPO" --stage "$STAGE" --release-id "$REL"; then
+    echo "✘ STAGE cleanup refused or failed — path left in place for inspection" >&2
   fi
 }
 trap cleanup_stage EXIT
@@ -323,8 +332,16 @@ echo "   initial_rollback_dirty=${DIRTY_STATUS} count=${DIRTY_COUNT}"
 
 # --- 3) Stage APP_SHA (full tree for in-stage ruff/pytest) ---
 log "stage APP_SHA payload into ${STAGE} (git archive; no checkout)"
-rm -rf "$STAGE"
+python3 "$GUARDS_PY" assert-safe-stage \
+  --app-repo "$APP_REPO" --stage "$STAGE" --release-id "$REL" \
+  || die "unsafe STAGE path before mkdir — refusing deploy"
+python3 "$GUARDS_PY" remove-safe-stage \
+  --app-repo "$APP_REPO" --stage "$STAGE" --release-id "$REL" \
+  || die "refusing to clear STAGE without safe-stage validation"
 mkdir -p "$STAGE"
+python3 "$GUARDS_PY" assert-safe-stage \
+  --app-repo "$APP_REPO" --stage "$STAGE" --release-id "$REL" --must-exist \
+  || die "STAGE failed post-mkdir safety check — refusing deploy"
 git -C "$APP_REPO" archive "$REQUIRED_SHA" | tar -x -C "$STAGE" \
   || die "git archive of $REQUIRED_SHA failed"
 
