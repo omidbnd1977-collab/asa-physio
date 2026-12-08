@@ -1,7 +1,9 @@
 # Example systemd unit for Staging only.
 # Install manually on the VPS (do NOT install as asa-physio.service):
 #   sudo useradd --system --home /srv/asa-staging --shell /usr/sbin/nologin asa-staging
-#   sudo chown -R asa-staging:asa-staging /srv/asa-staging
+#   sudo mkdir -p /srv/asa-staging && sudo chown -R asa-staging:asa-staging /srv/asa-staging
+#   cd /srv/asa-staging && sudo -u asa-staging python3 -m venv .venv
+#   sudo -u asa-staging /srv/asa-staging/.venv/bin/pip install -r requirements.txt
 #   sudo cp ops/asa-physio-staging.service.example /etc/systemd/system/asa-physio-staging.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now asa-physio-staging.service
@@ -9,6 +11,7 @@
 # Isolation contract:
 #   WorkingDirectory=/srv/asa-staging
 #   EnvironmentFile=/srv/asa-staging/.env.staging
+#   Python = /srv/asa-staging/.venv/bin/python (never the production venv)
 #   Listen 127.0.0.1:8081 (never production port 8080 / never the production app tree)
 #   Runs as dedicated non-root user asa-staging
 #   Must NEVER Conflict=/Stop/Restart the production unit
@@ -27,7 +30,7 @@ EnvironmentFile=-/srv/asa-staging/.env.staging
 Environment=APP_ENV=staging
 Environment=PORT=8081
 Environment=BIND_HOST=127.0.0.1
-ExecStart=/usr/bin/python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8081 --workers 1 --no-access-log
+ExecStart=/srv/asa-staging/.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8081 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import pwd
 import sys
 from pathlib import Path
 
@@ -15,8 +16,10 @@ PRODUCTION_ROOT = Path("/opt/asa-physio")
 STAGING_ROOT = Path("/srv/asa-staging")
 PRODUCTION_UNIT = "asa-physio"
 STAGING_UNIT = "asa-physio-staging"
+STAGING_USER = "asa-staging"
 PRODUCTION_PORT = 8080
 STAGING_PORT = 8081
+STAGING_VENV_PYTHON = "/srv/asa-staging/.venv/bin/python"
 
 
 def _resolve(path: Path, *, base: Path | None = None) -> Path:
@@ -109,11 +112,64 @@ def assert_unit_example_safe(unit_text: str) -> None:
         "systemctl restart asa-physio",
         "systemctl start asa-physio",
         f"Conflicts={PRODUCTION_UNIT}.service",
+        "/opt/asa-physio/.venv",
+        "/usr/bin/python3 -m uvicorn",
     ):
         if needle in unit_text:
             raise SystemExit(f"refusing staging unit: dangerous directive {needle!r}")
     if "User=asa-staging" not in unit_text or "Group=asa-staging" not in unit_text:
         raise SystemExit("refusing staging unit: dedicated User=/Group=asa-staging required")
+    if STAGING_VENV_PYTHON not in unit_text:
+        raise SystemExit(
+            f"refusing staging unit: ExecStart must use isolated {STAGING_VENV_PYTHON}"
+        )
+
+
+def ensure_staging_ownership(
+    cwd: Path,
+    *,
+    user: str = STAGING_USER,
+    dry_run: bool = False,
+) -> list[str]:
+    """Make staging data/release paths writable by the dedicated service user.
+
+    Refuses to touch anything under the production tree. Skips when the user
+    account does not exist (local/dev machines without asa-staging).
+    """
+    root = _resolve(cwd)
+    assert_staging_cwd(root, require_staging_root=False)
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        print(f"ownership_skipped=no_such_user:{user}")
+        return []
+
+    uid, gid = pw.pw_uid, pw.pw_gid
+    changed: list[str] = []
+    targets: list[Path] = []
+    for rel in ("data", "releases", "CURRENT_RELEASE", ".env.staging"):
+        path = root / rel
+        if path.exists():
+            targets.append(path)
+
+    def _chown_tree(path: Path) -> None:
+        if dry_run:
+            changed.append(str(path))
+            return
+        os.chown(path, uid, gid)
+        changed.append(str(path))
+        if path.is_dir():
+            for dirpath, dirnames, filenames in os.walk(path):
+                for name in dirnames + filenames:
+                    os.chown(Path(dirpath) / name, uid, gid)
+
+    for path in targets:
+        if is_under(path, PRODUCTION_ROOT) or path == PRODUCTION_ROOT:
+            raise SystemExit(f"refusing ownership change under production tree: {path}")
+        _chown_tree(path)
+    print(f"ownership_user={user}")
+    print(f"ownership_changed={len(changed)}")
+    return changed
 
 
 def check_staging_env(
@@ -138,6 +194,7 @@ def check_staging_env(
         "unit_name": unit,
         "staging_root": str(STAGING_ROOT),
         "production_root": str(PRODUCTION_ROOT),
+        "staging_venv_python": STAGING_VENV_PYTHON,
     }
 
 
@@ -153,6 +210,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
     )
     for key, value in info.items():
         print(f"{key}={value}")
+    return 0
+
+
+def _cmd_ownership(args: argparse.Namespace) -> int:
+    ensure_staging_ownership(
+        Path(args.cwd),
+        user=args.user,
+        dry_run=bool(args.dry_run),
+    )
     return 0
 
 
@@ -172,6 +238,15 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Require cwd == {STAGING_ROOT}",
     )
     p.set_defaults(func=_cmd_check)
+
+    o = sub.add_parser(
+        "ensure-staging-ownership",
+        help="chown staging data/releases to asa-staging (never production tree)",
+    )
+    o.add_argument("--cwd", default=os.getcwd())
+    o.add_argument("--user", default=os.environ.get("STAGING_USER", STAGING_USER))
+    o.add_argument("--dry-run", action="store_true")
+    o.set_defaults(func=_cmd_ownership)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

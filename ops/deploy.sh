@@ -17,6 +17,8 @@ set -a; . "./.env.$ENVNAME"; set +a
 : "${SECRET_KEY:?SECRET_KEY must be set}"
 
 if [[ "$ENVNAME" == "staging" ]]; then
+  # Staging always uses the staging unit — ignore inherited UNIT_NAME=asa-physio.
+  UNIT_NAME="asa-physio-staging"
   REQUIRE_ARGS=()
   if [[ "${REQUIRE_STAGING_ROOT:-}" == "1" ]]; then
     REQUIRE_ARGS+=(--require-staging-root)
@@ -26,12 +28,11 @@ if [[ "$ENVNAME" == "staging" ]]; then
     --db-path "${DB_PATH:-data/asa.db}" \
     --port "${PORT:-}" \
     --bind-host "${BIND_HOST:-}" \
-    --unit-name "${UNIT_NAME:-asa-physio-staging}" \
+    --unit-name "$UNIT_NAME" \
     "${REQUIRE_ARGS[@]}" \
     >/dev/null
   PORT="${PORT:-8081}"
   BIND_HOST="${BIND_HOST:-127.0.0.1}"
-  UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"
   echo "   staging_isolation ok (PORT=$PORT BIND_HOST=$BIND_HOST UNIT=$UNIT_NAME)"
 fi
 
@@ -62,16 +63,41 @@ echo "$REL" > CURRENT_RELEASE
 ls -1t releases 2>/dev/null | tail -n +6 | xargs -r -I{} rm -rf "releases/{}"
 
 echo "▸ 7/7 restart"
-if [[ "$ENVNAME" == "staging" ]] \
-  && command -v systemctl >/dev/null 2>&1 \
-  && systemctl cat "${UNIT_NAME}.service" >/dev/null 2>&1; then
-  # Staging may only restart asa-physio-staging — never asa-physio (production).
-  if [[ "$UNIT_NAME" != "asa-physio-staging" ]]; then
-    echo "✘ refusing systemctl restart of '$UNIT_NAME' from staging deploy (only asa-physio-staging)" >&2
+if [[ "$ENVNAME" == "staging" ]]; then
+  mkdir -p data/backups data/uploads
+  # Root CI deploys must leave data readable/writable by asa-staging (never production).
+  if id "${STAGING_USER:-asa-staging}" >/dev/null 2>&1; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      python3 -m ops.staging_isolation ensure-staging-ownership \
+        --cwd "$(pwd -P)" --user "${STAGING_USER:-asa-staging}"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      sudo -n python3 -m ops.staging_isolation ensure-staging-ownership \
+        --cwd "$(pwd -P)" --user "${STAGING_USER:-asa-staging}"
+    else
+      echo "⚠ cannot chown staging data to ${STAGING_USER:-asa-staging} (need root or passwordless sudo)" >&2
+    fi
+  else
+    echo "   ownership_skipped=no_such_user:${STAGING_USER:-asa-staging}"
+  fi
+
+  # Exactly one restart method — never systemd and serve.sh together.
+  STAGING_RESTART_MODE=""
+  if command -v systemctl >/dev/null 2>&1 \
+    && systemctl cat asa-physio-staging.service >/dev/null 2>&1; then
+    STAGING_RESTART_MODE=systemd
+    echo "   restart_mode=systemd"
+    echo "   restart via systemctl (asa-physio-staging)"
+    sudo systemctl restart asa-physio-staging
+  else
+    STAGING_RESTART_MODE=serve
+    echo "   restart_mode=serve"
+    ops/serve.sh restart staging
+  fi
+  # Guard against accidental dual-path edits.
+  if [[ "$STAGING_RESTART_MODE" != "systemd" && "$STAGING_RESTART_MODE" != "serve" ]]; then
+    echo "✘ staging restart_mode unset" >&2
     exit 1
   fi
-  echo "   restart via systemctl (asa-physio-staging)"
-  sudo systemctl restart asa-physio-staging
 else
   ops/serve.sh restart "$ENVNAME"
 fi

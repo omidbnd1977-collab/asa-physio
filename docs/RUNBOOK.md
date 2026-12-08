@@ -24,7 +24,7 @@ make serve                        # اجرا روی PORT
 | Deploy | `ops/deploy.sh staging` (+ CI) | فقط مسیر پین `deploy_production_pin.sh` |
 | env | `.env.staging` (روی سرور؛ commit نشود) | `.env.production` |
 
-`ops/staging_isolation.py` قبل از deploy/serve/rollback مربوط به staging جلوی اشاره به `/opt/asa-physio`، پورت `8080`، یا unit تولیدی `asa-physio` را می‌گیرد. الگوی unit: `ops/asa-physio-staging.service.example`.
+`ops/staging_isolation.py` قبل از deploy/serve/rollback مربوط به staging جلوی اشاره به درخت Production، پورت `8080`، یا unit تولیدی `asa-physio` را می‌گیرد. الگوی unit: `ops/asa-physio-staging.service.example` با Python داخل `/srv/asa-staging/.venv`.
 
 ## Deploy خودکار Staging از GitHub Actions
 
@@ -32,10 +32,13 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 
 ### پیش‌نیاز سرور Staging
 
-- مسیر کد روی سرور: `/srv/asa-staging` (کلون git با remote به همین مخزن؛ نه `/opt/asa-physio` و نه `/srv/asa`).
+- مسیر کد روی سرور فقط: `/srv/asa-staging` (کلون git جدا؛ هرگز WorkingDirectory یا DB سرویس Production).
 - فایل env محلی روی سرور: `.env.staging` (از روی `.env.example`؛ با `SECRET_KEY` و کانال تحویل پر شود). این فایل در مخزن commit نمی‌شود.
-- در `.env.staging` حداقل: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها زیر همان درخت staging.
-- سرویس: کاربر سیستمی غیر root با نام `asa-staging` بسازید، مالکیت `/srv/asa-staging` را به آن بدهید، سپس `asa-physio-staging.service` را از `ops/asa-physio-staging.service.example` نصب کنید. این unit نباید `Conflicts=` با Production داشته باشد و هرگز `asa-physio.service` را stop/restart نمی‌کند.
+- در `.env.staging` صریحاً: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها فقط زیر `/srv/asa-staging/data/…`.
+- کاربر سیستمی غیر root: `asa-staging`؛ مالکیت کل درخت `/srv/asa-staging` برای همان کاربر.
+- venv مستقل: `/srv/asa-staging/.venv` (نه venv درخت Production).
+- سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.
+- اگر CI با SSH به‌صورت root deploy کند، `ops/deploy.sh staging` قبل از restart مالکیت `data/` و `releases/` را به `asa-staging` برمی‌گرداند تا سرویس بتواند بخواند/بنویسد.
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
 - روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، `git fetch`/`git pull --ff-only` روی `origin/main` و سپس `ops/deploy.sh staging`.
 

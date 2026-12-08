@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 import subprocess
 import sys
 import textwrap
@@ -19,6 +21,7 @@ ROLLBACK_SH = ROOT / "ops" / "rollback.sh"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 UNIT_EXAMPLE = ROOT / "ops" / "asa-physio-staging.service.example"
 ENV_EXAMPLE = ROOT / ".env.example"
+RUNBOOK = ROOT / "docs" / "RUNBOOK.md"
 
 
 def test_staging_isolation_accepts_safe_params(tmp_path: Path):
@@ -36,12 +39,12 @@ def test_staging_isolation_accepts_safe_params(tmp_path: Path):
     assert info["bind_host"] == "127.0.0.1"
     assert info["unit_name"] == "asa-physio-staging"
     assert str(info["db_path"]).endswith("data/asa.db")
+    assert info["staging_venv_python"] == "/srv/asa-staging/.venv/bin/python"
 
 
 def test_staging_isolation_rejects_production_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from ops import staging_isolation as si
 
-    # Simulate production root without requiring it to exist on this machine.
     fake_prod = tmp_path / "opt" / "asa-physio"
     fake_prod.mkdir(parents=True)
     monkeypatch.setattr(si, "PRODUCTION_ROOT", fake_prod)
@@ -163,36 +166,262 @@ def test_cli_check_staging_ok(tmp_path: Path):
     assert "port=8081" in proc.stdout
 
 
+def test_ownership_skips_missing_user_and_refuses_production_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from ops import staging_isolation as si
+
+    fake_prod = tmp_path / "opt" / "asa-physio"
+    fake_prod.mkdir(parents=True)
+    monkeypatch.setattr(si, "PRODUCTION_ROOT", fake_prod)
+
+    with pytest.raises(SystemExit, match="production tree"):
+        si.ensure_staging_ownership(fake_prod, user="asa-staging", dry_run=True)
+
+    out = si.ensure_staging_ownership(
+        tmp_path, user="definitely-missing-asa-staging-user", dry_run=True
+    )
+    assert out == []
+
+
 def test_deploy_and_serve_scripts_wire_staging_isolation():
     deploy = DEPLOY_SH.read_text(encoding="utf-8")
     serve = SERVE_SH.read_text(encoding="utf-8")
     rollback = ROLLBACK_SH.read_text(encoding="utf-8")
 
     assert "ops.staging_isolation" in deploy
-    assert '[[ "$ENVNAME" == "staging" ]]' in deploy
-    assert "asa-physio-staging" in deploy
-    assert "only asa-physio-staging" in deploy
+    assert 'UNIT_NAME="asa-physio-staging"' in deploy
+    assert "restart_mode=systemd" in deploy
+    assert "restart_mode=serve" in deploy
+    assert "ensure-staging-ownership" in deploy
     assert "sudo systemctl restart asa-physio-staging" in deploy
     assert 'sudo systemctl restart "$UNIT_NAME"' not in deploy
-    assert "sudo systemctl restart asa-physio\n" not in deploy
-    assert 'sudo systemctl restart asa-physio"' not in deploy
+    # Exclusive branches: systemd path must not also call serve.sh in the same arm.
+    systemd_arm = deploy[deploy.index("restart_mode=systemd") : deploy.index("restart_mode=serve")]
+    assert "ops/serve.sh restart" not in systemd_arm
+    serve_arm = deploy[deploy.index("restart_mode=serve") :]
+    assert "systemctl restart asa-physio-staging" not in serve_arm.split("else", 1)[0]
 
     assert "ops.staging_isolation" in serve
     assert '[ "$ENVNAME" = "staging" ]' in serve
     assert 'PORT="${PORT:-8081}"' in serve
     assert 'BIND_HOST="${BIND_HOST:-127.0.0.1}"' in serve
-    # Non-staging retains historical defaults.
     assert 'PORT="${PORT:-8080}"' in serve
     assert 'BIND_HOST="${BIND_HOST:-0.0.0.0}"' in serve
     assert "--host 0.0.0.0" not in serve
     assert '--host "$BIND_HOST"' in serve
+    assert '--port "$PORT"' in serve
 
-    assert 'UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"' in rollback
+    # Staging rollback forces the staging unit even if UNIT_NAME was inherited.
+    assert re.search(
+        r'ENVNAME" == "staging".*?UNIT_NAME="asa-physio-staging"',
+        rollback,
+        flags=re.S,
+    )
     assert 'UNIT_NAME="${UNIT_NAME:-asa-physio}"' in rollback
-    assert "staging rollback cannot restart" in rollback
-    assert "production rollback cannot use staging unit" in rollback
     assert "sudo systemctl restart asa-physio-staging" in rollback
     assert "ops.staging_isolation" in rollback
+    # Staging arm hard-codes the staging unit; production arm keeps "$UNIT_NAME".
+    staging_restart = rollback[
+        rollback.index("restart via systemctl (asa-physio-staging)") : rollback.index(
+            "restart via ops/serve.sh"
+        )
+    ]
+    assert "asa-physio-staging" in staging_restart
+    assert 'restart "$UNIT_NAME"' not in staging_restart
+
+
+def test_rollback_staging_default_unit_ignores_inherited_production_unit(tmp_path: Path):
+    """ENVNAME=staging always selects asa-physio-staging, never production."""
+    rollback = ROLLBACK_SH.read_text(encoding="utf-8")
+    start = rollback.index('ENVNAME="${ENVNAME:-staging}"')
+    end = rollback.index('EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-22}"', start)
+    block = rollback[start:end]
+    harness = tmp_path / "unit_default.sh"
+    harness.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            ENVNAME=staging
+            UNIT_NAME=asa-physio
+            {block}
+            echo "resolved_unit=$UNIT_NAME"
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "resolved_unit=asa-physio-staging" in proc.stdout
+    assert "resolved_unit=asa-physio\n" not in proc.stdout
+
+
+def test_deploy_restart_is_exclusive_systemd_or_serve(tmp_path: Path):
+    """With a fake systemctl unit present, only systemd restart runs (not serve.sh)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "actions.log"
+    log.write_text("", encoding="utf-8")
+
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "systemctl:$*" >>{log!s}
+            if [[ "$1" == "cat" && "$2" == "asa-physio-staging.service" ]]; then
+              exit 0
+            fi
+            if [[ "$1" == "restart" && "$2" == "asa-physio-staging" ]]; then
+              exit 0
+            fi
+            if [[ "$1" == "restart" && "$2" == "asa-physio" ]]; then
+              echo "PRODUCTION_RESTART" >>{log!s}
+              exit 1
+            fi
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+
+    sudo = bin_dir / "sudo"
+    sudo.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            exec "$@"
+            """
+        ),
+        encoding="utf-8",
+    )
+    sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
+
+    serve = bin_dir / "serve.sh"
+    serve.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "serve:$*" >>{log!s}
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    serve.chmod(serve.stat().st_mode | stat.S_IXUSR)
+
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    start = deploy.index('echo "▸ 7/7 restart"')
+    end = deploy.index("sleep 2")
+    block = deploy[start:end].replace("ops/serve.sh", str(serve))
+
+    harness = tmp_path / "restart_gate.sh"
+    harness.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH={str(bin_dir)!r}:"$PATH"
+            ENVNAME=staging
+            STAGING_USER=nosuch-staging-user-for-tests
+            PORT=8081
+            {block}
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr + log.read_text(encoding="utf-8")
+    assert proc.returncode == 0, combined
+    assert "restart_mode=systemd" in combined
+    assert "systemctl:restart asa-physio-staging" in combined
+    assert "serve:" not in combined
+    assert "PRODUCTION_RESTART" not in combined
+
+
+def test_deploy_restart_serve_only_without_systemd_unit(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "actions.log"
+    log.write_text("", encoding="utf-8")
+
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "systemctl:$*" >>{log!s}
+            if [[ "$1" == "cat" ]]; then
+              exit 1
+            fi
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+
+    serve = bin_dir / "serve.sh"
+    serve.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "serve:$*" >>{log!s}
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    serve.chmod(serve.stat().st_mode | stat.S_IXUSR)
+
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    start = deploy.index('echo "▸ 7/7 restart"')
+    end = deploy.index("sleep 2")
+    block = deploy[start:end].replace("ops/serve.sh", str(serve))
+
+    harness = tmp_path / "restart_serve.sh"
+    harness.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH={str(bin_dir)!r}:"$PATH"
+            ENVNAME=staging
+            STAGING_USER=nosuch-staging-user-for-tests
+            PORT=8081
+            {block}
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr + log.read_text(encoding="utf-8")
+    assert proc.returncode == 0, combined
+    assert "restart_mode=serve" in combined
+    assert "serve:restart staging" in combined
+    assert "systemctl:restart" not in combined
 
 
 def test_ci_staging_job_targets_asa_staging_only():
@@ -208,6 +437,23 @@ def test_ci_staging_job_targets_asa_staging_only():
     assert 'echo "ssh' not in staging
 
 
+def test_runbook_staging_paths_match_ci():
+    runbook = RUNBOOK.read_text(encoding="utf-8")
+    staging_section = runbook[runbook.index("## جداسازی Staging از Production") :]
+    # Truncate before production-only rollback sample that legitimately names APP_REPO.
+    nxt = staging_section.find("## دستورهای روزمره")
+    staging_docs = staging_section[:nxt] if nxt != -1 else staging_section
+    assert "/srv/asa-staging" in staging_docs
+    assert "cd /srv/asa-staging" in staging_docs
+    assert "/srv/asa\n" not in staging_docs
+    assert "/srv/asa`" not in staging_docs
+    assert "/srv/asa)" not in staging_docs
+    assert "/srv/asa " not in staging_docs
+    assert "PORT=8081" in staging_docs
+    assert "BIND_HOST=127.0.0.1" in staging_docs
+    assert ".venv" in staging_docs
+
+
 def test_staging_unit_example_is_isolated():
     from ops.staging_isolation import assert_unit_example_safe
 
@@ -218,8 +464,9 @@ def test_staging_unit_example_is_isolated():
     assert "User=asa-staging" in text
     assert "Group=asa-staging" in text
     assert "Conflicts=" not in text
-    assert "Conflicts=asa-physio.service" not in text
-    assert "/opt/asa-physio" not in text
+    assert "/srv/asa-staging/.venv/bin/python" in text
+    assert "/opt/asa-physio/.venv" not in text
+    assert "/usr/bin/python3 -m uvicorn" not in text
     assert "--port 8080" not in text
     assert_unit_example_safe(text)
 
@@ -239,17 +486,12 @@ def test_env_example_has_no_secrets_and_staging_safe_defaults():
     assert "SECRET_KEY=sk-" not in text
     assert "PORT=8081" in text
     assert "BIND_HOST=127.0.0.1" in text
+    assert "PORT=8080" not in text
     assert "BEGIN " not in text
     assert "PRIVATE KEY" not in text
 
 
 def test_serve_staging_defaults_reject_port_8080(tmp_path: Path):
-    """Harness: staging branch of serve defaults must fail closed on PORT=8080."""
-    import stat
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    # Isolation module path via PYTHONPATH=repo root.
     harness = tmp_path / "serve_port_gate.sh"
     harness.write_text(
         textwrap.dedent(
@@ -281,3 +523,11 @@ def test_serve_staging_defaults_reject_port_8080(tmp_path: Path):
     )
     assert proc.returncode != 0
     assert "8080" in (proc.stdout + proc.stderr)
+
+
+def test_serve_sh_passes_bind_host_into_uvicorn():
+    serve = SERVE_SH.read_text(encoding="utf-8")
+    assert re.search(
+        r'uvicorn api\.main:app --host "\$BIND_HOST" --port "\$PORT"',
+        serve,
+    )

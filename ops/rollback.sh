@@ -59,10 +59,11 @@ echo "   rollback_guards=${GUARDS_PY}"
 
 ENVNAME="${ENVNAME:-staging}"
 # Unit defaults are env-specific so a staging rollback cannot restart production.
-if [[ "$ENVNAME" == "production" ]]; then
+# Staging always forces asa-physio-staging (ignore inherited UNIT_NAME=asa-physio).
+if [[ "$ENVNAME" == "staging" ]]; then
+  UNIT_NAME="asa-physio-staging"
+elif [[ "$ENVNAME" == "production" ]]; then
   UNIT_NAME="${UNIT_NAME:-asa-physio}"
-elif [[ "$ENVNAME" == "staging" ]]; then
-  UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"
 else
   UNIT_NAME="${UNIT_NAME:-asa-physio}"
 fi
