@@ -165,14 +165,16 @@ fi
 if [[ "$ENVNAME" == "production" || "${ROLLBACK_SYSTEMD:-}" == "1" ]]; then
   command -v systemctl >/dev/null 2>&1 || die "systemctl required for production rollback"
   [[ "$UNIT_NAME" != "asa-physio-staging" ]] || die "production rollback cannot use staging unit"
+  [[ "$UNIT_NAME" == "asa-physio" ]] || die "production rollback UNIT_NAME must be asa-physio"
   log "restart via systemctl ($UNIT_NAME)"
   sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
 elif [[ "$ENVNAME" == "staging" ]] \
   && command -v systemctl >/dev/null 2>&1 \
-  && systemctl cat "${UNIT_NAME}.service" >/dev/null 2>&1; then
-  [[ "$UNIT_NAME" != "asa-physio" ]] || die "staging rollback cannot restart production unit"
-  log "restart via systemctl ($UNIT_NAME)"
-  sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
+  && systemctl cat "asa-physio-staging.service" >/dev/null 2>&1; then
+  [[ "$UNIT_NAME" == "asa-physio-staging" ]] || die "staging rollback cannot restart '$UNIT_NAME' (only asa-physio-staging)"
+  log "restart via systemctl (asa-physio-staging)"
+  # Hard-coded unit name: never interpolate a value that could become asa-physio.
+  sudo systemctl restart asa-physio-staging || die "systemctl restart asa-physio-staging failed"
 else
   log "restart via ops/serve.sh ($ENVNAME)"
   ops/serve.sh restart "$ENVNAME"

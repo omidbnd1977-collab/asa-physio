@@ -85,11 +85,35 @@ def assert_staging_bind_host(bind_host: str | None) -> str:
 
 def staging_unit_name(unit_name: str | None = None) -> str:
     name = (unit_name or "").strip() or STAGING_UNIT
-    if name == PRODUCTION_UNIT or name == f"{PRODUCTION_UNIT}.service":
+    bare = name.removesuffix(".service")
+    if bare == PRODUCTION_UNIT:
         raise SystemExit(
             f"refusing staging: UNIT_NAME={name} is the production unit; use {STAGING_UNIT}"
         )
-    return name.removesuffix(".service")
+    if bare != STAGING_UNIT:
+        raise SystemExit(
+            f"refusing staging: UNIT_NAME={name} is not allowed; "
+            f"only {STAGING_UNIT} may be started/stopped/restarted for staging"
+        )
+    return bare
+
+
+def assert_unit_example_safe(unit_text: str) -> None:
+    """Static contract for the checked-in staging systemd unit example."""
+    if "Conflicts=" in unit_text:
+        raise SystemExit(
+            "refusing staging unit: Conflicts= can stop production (asa-physio.service)"
+        )
+    for needle in (
+        "systemctl stop asa-physio",
+        "systemctl restart asa-physio",
+        "systemctl start asa-physio",
+        f"Conflicts={PRODUCTION_UNIT}.service",
+    ):
+        if needle in unit_text:
+            raise SystemExit(f"refusing staging unit: dangerous directive {needle!r}")
+    if "User=asa-staging" not in unit_text or "Group=asa-staging" not in unit_text:
+        raise SystemExit("refusing staging unit: dedicated User=/Group=asa-staging required")
 
 
 def check_staging_env(

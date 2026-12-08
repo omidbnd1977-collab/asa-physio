@@ -65,13 +65,13 @@ echo "▸ 7/7 restart"
 if [[ "$ENVNAME" == "staging" ]] \
   && command -v systemctl >/dev/null 2>&1 \
   && systemctl cat "${UNIT_NAME}.service" >/dev/null 2>&1; then
-  # Never restart asa-physio (production) from a staging deploy.
-  if [[ "$UNIT_NAME" == "asa-physio" ]]; then
-    echo "✘ refusing to systemctl restart production unit from staging deploy" >&2
+  # Staging may only restart asa-physio-staging — never asa-physio (production).
+  if [[ "$UNIT_NAME" != "asa-physio-staging" ]]; then
+    echo "✘ refusing systemctl restart of '$UNIT_NAME' from staging deploy (only asa-physio-staging)" >&2
     exit 1
   fi
-  echo "   restart via systemctl ($UNIT_NAME)"
-  sudo systemctl restart "$UNIT_NAME"
+  echo "   restart via systemctl (asa-physio-staging)"
+  sudo systemctl restart asa-physio-staging
 else
   ops/serve.sh restart "$ENVNAME"
 fi

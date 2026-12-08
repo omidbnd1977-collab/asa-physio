@@ -35,7 +35,7 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 - مسیر کد روی سرور: `/srv/asa-staging` (کلون git با remote به همین مخزن؛ نه `/opt/asa-physio` و نه `/srv/asa`).
 - فایل env محلی روی سرور: `.env.staging` (از روی `.env.example`؛ با `SECRET_KEY` و کانال تحویل پر شود). این فایل در مخزن commit نمی‌شود.
 - در `.env.staging` حداقل: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها زیر همان درخت staging.
-- سرویس: نصب `asa-physio-staging.service` از روی `ops/asa-physio-staging.service.example`.
+- سرویس: کاربر سیستمی غیر root با نام `asa-staging` بسازید، مالکیت `/srv/asa-staging` را به آن بدهید، سپس `asa-physio-staging.service` را از `ops/asa-physio-staging.service.example` نصب کنید. این unit نباید `Conflicts=` با Production داشته باشد و هرگز `asa-physio.service` را stop/restart نمی‌کند.
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
 - روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، `git fetch`/`git pull --ff-only` روی `origin/main` و سپس `ops/deploy.sh staging`.
 

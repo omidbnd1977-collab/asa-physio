@@ -113,6 +113,19 @@ def test_staging_isolation_rejects_production_unit(tmp_path: Path):
         )
 
 
+def test_staging_isolation_rejects_non_staging_unit(tmp_path: Path):
+    from ops.staging_isolation import check_staging_env
+
+    with pytest.raises(SystemExit, match="not allowed"):
+        check_staging_env(
+            cwd=tmp_path,
+            db_path="data/asa.db",
+            port=8081,
+            bind_host="127.0.0.1",
+            unit_name="something-else",
+        )
+
+
 def test_staging_isolation_require_root(tmp_path: Path):
     from ops.staging_isolation import check_staging_env
 
@@ -158,7 +171,11 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
     assert "ops.staging_isolation" in deploy
     assert '[[ "$ENVNAME" == "staging" ]]' in deploy
     assert "asa-physio-staging" in deploy
-    assert "refusing to systemctl restart production unit from staging deploy" in deploy
+    assert "only asa-physio-staging" in deploy
+    assert "sudo systemctl restart asa-physio-staging" in deploy
+    assert 'sudo systemctl restart "$UNIT_NAME"' not in deploy
+    assert "sudo systemctl restart asa-physio\n" not in deploy
+    assert 'sudo systemctl restart asa-physio"' not in deploy
 
     assert "ops.staging_isolation" in serve
     assert '[ "$ENVNAME" = "staging" ]' in serve
@@ -172,8 +189,9 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
 
     assert 'UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"' in rollback
     assert 'UNIT_NAME="${UNIT_NAME:-asa-physio}"' in rollback
-    assert "staging rollback cannot restart production unit" in rollback
+    assert "staging rollback cannot restart" in rollback
     assert "production rollback cannot use staging unit" in rollback
+    assert "sudo systemctl restart asa-physio-staging" in rollback
     assert "ops.staging_isolation" in rollback
 
 
@@ -191,13 +209,27 @@ def test_ci_staging_job_targets_asa_staging_only():
 
 
 def test_staging_unit_example_is_isolated():
+    from ops.staging_isolation import assert_unit_example_safe
+
     text = UNIT_EXAMPLE.read_text(encoding="utf-8")
     assert "WorkingDirectory=/srv/asa-staging" in text
     assert "EnvironmentFile=-/srv/asa-staging/.env.staging" in text
     assert "--host 127.0.0.1 --port 8081" in text
-    assert "Conflicts=asa-physio.service" in text
+    assert "User=asa-staging" in text
+    assert "Group=asa-staging" in text
+    assert "Conflicts=" not in text
+    assert "Conflicts=asa-physio.service" not in text
     assert "/opt/asa-physio" not in text
     assert "--port 8080" not in text
+    assert_unit_example_safe(text)
+
+
+def test_staging_unit_example_rejects_conflicts_directive():
+    from ops.staging_isolation import assert_unit_example_safe
+
+    toxic = UNIT_EXAMPLE.read_text(encoding="utf-8") + "\nConflicts=asa-physio.service\n"
+    with pytest.raises(SystemExit, match="Conflicts="):
+        assert_unit_example_safe(toxic)
 
 
 def test_env_example_has_no_secrets_and_staging_safe_defaults():
