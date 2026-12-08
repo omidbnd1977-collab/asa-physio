@@ -176,6 +176,20 @@ elif [[ "$ENVNAME" == "staging" ]] \
   log "restart via systemctl (asa-physio-staging)"
   # Hard-coded unit name: never interpolate a value that could become asa-physio.
   sudo systemctl restart asa-physio-staging || die "systemctl restart asa-physio-staging failed"
+elif [[ "$ENVNAME" == "staging" ]]; then
+  # No staging unit: never fall back to root uvicorn.
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "${STAGING_USER:-asa-staging}" >/dev/null 2>&1; then
+      log "restart via sudo -u ${STAGING_USER:-asa-staging} ops/serve.sh (no systemd unit)"
+      sudo -u "${STAGING_USER:-asa-staging}" -H -- "$APP_REPO/ops/serve.sh" restart staging \
+        || die "staging serve restart as ${STAGING_USER:-asa-staging} failed"
+    else
+      die "refusing to start staging uvicorn as root; install asa-physio-staging.service or create user asa-staging"
+    fi
+  else
+    log "restart via ops/serve.sh (staging)"
+    ops/serve.sh restart staging
+  fi
 else
   log "restart via ops/serve.sh ($ENVNAME)"
   ops/serve.sh restart "$ENVNAME"

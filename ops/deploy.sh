@@ -81,6 +81,7 @@ if [[ "$ENVNAME" == "staging" ]]; then
   fi
 
   # Exactly one restart method — never systemd and serve.sh together.
+  # Never start staging uvicorn as root (CI SSH is often root).
   STAGING_RESTART_MODE=""
   if command -v systemctl >/dev/null 2>&1 \
     && systemctl cat asa-physio-staging.service >/dev/null 2>&1; then
@@ -88,16 +89,28 @@ if [[ "$ENVNAME" == "staging" ]]; then
     echo "   restart_mode=systemd"
     echo "   restart via systemctl (asa-physio-staging)"
     sudo systemctl restart asa-physio-staging
+  elif [[ "$(id -u)" -eq 0 ]]; then
+    if id "${STAGING_USER:-asa-staging}" >/dev/null 2>&1; then
+      STAGING_RESTART_MODE=serve-user
+      echo "   restart_mode=serve-user"
+      echo "   restart via sudo -u ${STAGING_USER:-asa-staging} ops/serve.sh"
+      sudo -u "${STAGING_USER:-asa-staging}" -H -- "$(pwd -P)/ops/serve.sh" restart staging
+    else
+      echo "✘ refusing to start staging uvicorn as root; install asa-physio-staging.service or create user asa-staging" >&2
+      exit 1
+    fi
   else
     STAGING_RESTART_MODE=serve
     echo "   restart_mode=serve"
     ops/serve.sh restart staging
   fi
-  # Guard against accidental dual-path edits.
-  if [[ "$STAGING_RESTART_MODE" != "systemd" && "$STAGING_RESTART_MODE" != "serve" ]]; then
-    echo "✘ staging restart_mode unset" >&2
-    exit 1
-  fi
+  case "$STAGING_RESTART_MODE" in
+    systemd|serve-user|serve) ;;
+    *)
+      echo "✘ staging restart_mode unset/invalid: ${STAGING_RESTART_MODE:-}" >&2
+      exit 1
+      ;;
+  esac
 else
   ops/serve.sh restart "$ENVNAME"
 fi

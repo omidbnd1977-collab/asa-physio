@@ -120,4 +120,4 @@ jobs:
             -o UserKnownHostsFile="$HOSTS_FILE" \
             -o GlobalKnownHostsFile=/dev/null \
             "$STAGING_HOST" \
-            "set -eu; cd /srv/asa-staging; export REQUIRE_STAGING_ROOT=1; git fetch origin main; git pull --ff-only origin main; ops/deploy.sh staging"
+            "set -eu; cd /srv/asa-staging; export REQUIRE_STAGING_ROOT=1; sudo -u asa-staging git fetch origin main; sudo -u asa-staging git pull --ff-only origin main; ops/deploy.sh staging"

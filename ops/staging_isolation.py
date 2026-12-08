@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import pwd
+import re
 import sys
 from pathlib import Path
 
@@ -125,13 +126,35 @@ def assert_unit_example_safe(unit_text: str) -> None:
         )
 
 
+def assert_ci_staging_remote_safe(remote_cmd: str) -> None:
+    """Fail closed if CI remote shell runs git as root or disables ownership checks."""
+    text = remote_cmd.strip()
+    if "safe.directory=*" in text or "safe.directory '*'" in text or 'safe.directory="*"' in text:
+        raise SystemExit("refusing staging CI remote: safe.directory=* is not allowed")
+    if "safe.directory" in text:
+        raise SystemExit(
+            "refusing staging CI remote: do not set git safe.directory; "
+            "run git as asa-staging instead"
+        )
+    if "sudo -u asa-staging git fetch" not in text:
+        raise SystemExit("refusing staging CI remote: git fetch must run as `sudo -u asa-staging`")
+    if "sudo -u asa-staging git pull" not in text:
+        raise SystemExit("refusing staging CI remote: git pull must run as `sudo -u asa-staging`")
+    # Bare git after ; / && / newline would run as the SSH login user (often root).
+    if re.search(r"(?:;|&&|\n)\s*git\s+", text):
+        raise SystemExit(
+            "refusing staging CI remote: bare git must not run as the SSH login user; "
+            "use `sudo -u asa-staging git …`"
+        )
+
+
 def ensure_staging_ownership(
     cwd: Path,
     *,
     user: str = STAGING_USER,
     dry_run: bool = False,
 ) -> list[str]:
-    """Make staging data/release paths writable by the dedicated service user.
+    """Make staging data/release/.git paths writable by the dedicated service user.
 
     Refuses to touch anything under the production tree. Skips when the user
     account does not exist (local/dev machines without asa-staging).
@@ -147,7 +170,7 @@ def ensure_staging_ownership(
     uid, gid = pw.pw_uid, pw.pw_gid
     changed: list[str] = []
     targets: list[Path] = []
-    for rel in ("data", "releases", "CURRENT_RELEASE", ".env.staging"):
+    for rel in ("data", "releases", "CURRENT_RELEASE", ".env.staging", ".git"):
         path = root / rel
         if path.exists():
             targets.append(path)

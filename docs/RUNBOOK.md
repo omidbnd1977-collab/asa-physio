@@ -38,9 +38,10 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 - کاربر سیستمی غیر root: `asa-staging`؛ مالکیت کل درخت `/srv/asa-staging` برای همان کاربر.
 - venv مستقل: `/srv/asa-staging/.venv` (نه venv درخت Production).
 - سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.
-- اگر CI با SSH به‌صورت root deploy کند، `ops/deploy.sh staging` قبل از restart مالکیت `data/` و `releases/` را به `asa-staging` برمی‌گرداند تا سرویس بتواند بخواند/بنویسد.
+- اگر CI با SSH به‌صورت root deploy کند: `git fetch`/`git pull` فقط با `sudo -u asa-staging` اجرا می‌شود (بدون `safe.directory=*`). سپس `ops/deploy.sh staging` مالکیت `data/`، `releases/` و `.git` را برای `asa-staging` درست می‌کند و uvicorn را هرگز به‌عنوان root بالا نمی‌آورد (systemd یا `sudo -u asa-staging`).
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
-- روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، `git fetch`/`git pull --ff-only` روی `origin/main` و سپس `ops/deploy.sh staging`.
+- روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، سپس:
+  `sudo -u asa-staging git fetch origin main && sudo -u asa-staging git pull --ff-only origin main && ops/deploy.sh staging`
 
 ### Secrets در GitHub Environment `staging`
 
@@ -59,8 +60,8 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 ```bash
 cd /srv/asa-staging
 export REQUIRE_STAGING_ROOT=1
-git fetch origin main
-git pull --ff-only origin main
+sudo -u asa-staging git fetch origin main
+sudo -u asa-staging git pull --ff-only origin main
 ops/deploy.sh staging
 ```
 

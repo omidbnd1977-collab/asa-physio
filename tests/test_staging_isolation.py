@@ -192,15 +192,18 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
     assert "ops.staging_isolation" in deploy
     assert 'UNIT_NAME="asa-physio-staging"' in deploy
     assert "restart_mode=systemd" in deploy
+    assert "restart_mode=serve-user" in deploy
     assert "restart_mode=serve" in deploy
     assert "ensure-staging-ownership" in deploy
+    assert "refusing to start staging uvicorn as root" in deploy
     assert "sudo systemctl restart asa-physio-staging" in deploy
     assert 'sudo systemctl restart "$UNIT_NAME"' not in deploy
     # Exclusive branches: systemd path must not also call serve.sh in the same arm.
-    systemd_arm = deploy[deploy.index("restart_mode=systemd") : deploy.index("restart_mode=serve")]
+    systemd_arm = deploy[
+        deploy.index("restart_mode=systemd") : deploy.index("restart_mode=serve-user")
+    ]
     assert "ops/serve.sh restart" not in systemd_arm
-    serve_arm = deploy[deploy.index("restart_mode=serve") :]
-    assert "systemctl restart asa-physio-staging" not in serve_arm.split("else", 1)[0]
+    assert "systemctl restart asa-physio\n" not in systemd_arm
 
     assert "ops.staging_isolation" in serve
     assert '[ "$ENVNAME" = "staging" ]' in serve
@@ -392,7 +395,10 @@ def test_deploy_restart_serve_only_without_systemd_unit(tmp_path: Path):
     deploy = DEPLOY_SH.read_text(encoding="utf-8")
     start = deploy.index('echo "▸ 7/7 restart"')
     end = deploy.index("sleep 2")
+    # Force non-root path by stubbing id -u -> 1000
     block = deploy[start:end].replace("ops/serve.sh", str(serve))
+    block = block.replace(' "$(id -u)" ', ' "$(path_id_u)" ')
+    # Use a helper name; define path_id_u in harness.
 
     harness = tmp_path / "restart_serve.sh"
     harness.write_text(
@@ -401,6 +407,7 @@ def test_deploy_restart_serve_only_without_systemd_unit(tmp_path: Path):
             #!/usr/bin/env bash
             set -euo pipefail
             export PATH={str(bin_dir)!r}:"$PATH"
+            path_id_u() {{ echo 1000; }}
             ENVNAME=staging
             STAGING_USER=nosuch-staging-user-for-tests
             PORT=8081
@@ -424,17 +431,262 @@ def test_deploy_restart_serve_only_without_systemd_unit(tmp_path: Path):
     assert "systemctl:restart" not in combined
 
 
+def test_deploy_refuses_root_uvicorn_without_unit_or_staging_user(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "actions.log"
+    log.write_text("", encoding="utf-8")
+
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "systemctl:$*" >>{log!s}
+            exit 1
+            """
+        ),
+        encoding="utf-8",
+    )
+    systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+
+    serve = bin_dir / "serve.sh"
+    serve.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "serve_as_root:$*" >>{log!s}
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    serve.chmod(serve.stat().st_mode | stat.S_IXUSR)
+
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    start = deploy.index('echo "▸ 7/7 restart"')
+    end = deploy.index("sleep 2")
+    block = deploy[start:end].replace("ops/serve.sh", str(serve))
+    block = block.replace(' "$(id -u)" ', ' "$(path_id_u)" ')
+    block = block.replace(
+        'id "${STAGING_USER:-asa-staging}"',
+        'path_id_staging_user "${STAGING_USER:-asa-staging}"',
+    )
+
+    harness = tmp_path / "root_refuse.sh"
+    harness.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH={str(bin_dir)!r}:"$PATH"
+            path_id_u() {{ echo 0; }}
+            path_id_staging_user() {{ return 1; }}
+            ENVNAME=staging
+            STAGING_USER=nosuch-staging-user-for-tests
+            PORT=8081
+            {block}
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr + log.read_text(encoding="utf-8")
+    assert proc.returncode != 0
+    assert "refusing to start staging uvicorn as root" in combined
+    assert "serve_as_root:" not in combined
+    assert "PRODUCTION_RESTART" not in combined
+    assert "systemctl:restart asa-physio" not in combined
+
+
+def test_deploy_root_fallback_uses_sudo_u_staging_user(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "actions.log"
+    log.write_text("", encoding="utf-8")
+
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "systemctl:$*" >>{log!s}
+            exit 1
+            """
+        ),
+        encoding="utf-8",
+    )
+    systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+
+    sudo = bin_dir / "sudo"
+    sudo.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "sudo:$*" >>{log!s}
+            if [[ "$1" == "-u" ]]; then
+              shift 2
+              if [[ "$1" == "-H" ]]; then shift; fi
+              if [[ "$1" == "--" ]]; then shift; fi
+              exec "$@"
+            fi
+            exec "$@"
+            """
+        ),
+        encoding="utf-8",
+    )
+    sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
+
+    # Absolute serve path will be tmp_path/ops/serve.sh from $(pwd -P)/ops/serve.sh
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    serve = ops_dir / "serve.sh"
+    serve.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            echo "serve_user:$*" >>{log!s}
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    serve.chmod(serve.stat().st_mode | stat.S_IXUSR)
+
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    start = deploy.index('echo "▸ 7/7 restart"')
+    end = deploy.index("sleep 2")
+    block = deploy[start:end]
+    block = block.replace(' "$(id -u)" ', ' "$(path_id_u)" ')
+    block = block.replace(
+        'id "${STAGING_USER:-asa-staging}"',
+        'path_id_staging_user "${STAGING_USER:-asa-staging}"',
+    )
+
+    harness = tmp_path / "root_sudo_user.sh"
+    harness.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH={str(bin_dir)!r}:"$PATH"
+            path_id_u() {{ echo 0; }}
+            path_id_staging_user() {{ return 0; }}
+            ENVNAME=staging
+            STAGING_USER=asa-staging
+            PORT=8081
+            {block}
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    combined = proc.stdout + proc.stderr + log.read_text(encoding="utf-8")
+    assert proc.returncode == 0, combined
+    assert "restart_mode=serve-user" in combined
+    assert "serve_user:restart staging" in combined
+    assert "systemctl:restart asa-physio-staging" not in combined
+    assert "systemctl:restart asa-physio\n" not in combined
+
+
+def test_serve_sh_refuses_root_for_staging(tmp_path: Path):
+    serve = SERVE_SH.read_text(encoding="utf-8")
+    assert "refusing to run staging uvicorn as root" in serve
+    # Run only the staging root guard by wrapping the same condition.
+    harness = tmp_path / "serve_root.sh"
+    harness.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            path_id_u() { echo 0; }
+            ENVNAME=staging
+            if [ "$ENVNAME" = "staging" ]; then
+              if [ "$(path_id_u)" -eq 0 ]; then
+                echo "✘ refusing to run staging uvicorn as root; use asa-physio-staging.service or sudo -u asa-staging" >&2
+                exit 1
+              fi
+            fi
+            echo "should_not_reach"
+            """
+        ),
+        encoding="utf-8",
+    )
+    harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
+    proc = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "refusing to run staging uvicorn as root" in proc.stderr
+    assert "should_not_reach" not in proc.stdout
+
+
+def test_ownership_targets_include_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from ops import staging_isolation as si
+
+    (tmp_path / "data").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(
+        si.pwd,
+        "getpwnam",
+        lambda _name: type("P", (), {"pw_uid": 1234, "pw_gid": 1234})(),
+    )
+    changed = si.ensure_staging_ownership(tmp_path, user="asa-staging", dry_run=True)
+    assert any(p.endswith("/.git") or p.endswith(".git") for p in changed)
+    assert any("data" in p for p in changed)
+
+
 def test_ci_staging_job_targets_asa_staging_only():
+    from ops.staging_isolation import assert_ci_staging_remote_safe
+
     text = CI_YML.read_text(encoding="utf-8")
     staging = text[text.index("deploy to staging") :]
     assert "cd /srv/asa-staging" in staging
     assert "REQUIRE_STAGING_ROOT=1" in staging
     assert "ops/deploy.sh staging" in staging
+    assert "sudo -u asa-staging git fetch origin main" in staging
+    assert "sudo -u asa-staging git pull --ff-only origin main" in staging
+    assert "safe.directory" not in staging
     assert "cd /srv/asa;" not in staging
     assert "/opt/asa-physio" not in staging
     assert "asa-physio.service" not in staging
     assert "needs: check" in text[text.index("  staging:") :]
     assert 'echo "ssh' not in staging
+    # Extract the remote SSH payload (last double-quoted remote command).
+    remote = staging[staging.rindex('"set -eu;') : staging.rindex('"') + 1].strip('"')
+    assert_ci_staging_remote_safe(remote)
+
+
+def test_ci_staging_remote_rejects_root_git_and_safe_directory_star():
+    from ops.staging_isolation import assert_ci_staging_remote_safe
+
+    with pytest.raises(SystemExit, match="asa-staging"):
+        assert_ci_staging_remote_safe(
+            "set -eu; cd /srv/asa-staging; git fetch origin main; git pull --ff-only origin main"
+        )
+    with pytest.raises(SystemExit, match="safe.directory"):
+        assert_ci_staging_remote_safe(
+            "set -eu; cd /srv/asa-staging; git -c safe.directory=* fetch origin main; "
+            "sudo -u asa-staging git pull --ff-only origin main"
+        )
 
 
 def test_runbook_staging_paths_match_ci():

@@ -10,6 +10,11 @@ mkdir -p data
 [ -f ".env.$ENVNAME" ] && { set -a; . "./.env.$ENVNAME"; set +a; }
 
 if [ "$ENVNAME" = "staging" ]; then
+  # Defense in depth: staging uvicorn must never run as root (use systemd or sudo -u asa-staging).
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "✘ refusing to run staging uvicorn as root; use asa-physio-staging.service or sudo -u asa-staging" >&2
+    exit 1
+  fi
   python3 -m ops.staging_isolation check-staging \
     --cwd "$(pwd -P)" \
     --db-path "${DB_PATH:-data/asa.db}" \
