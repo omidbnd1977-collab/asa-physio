@@ -159,7 +159,12 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def assert_staging_notify_safe(env: dict[str, str]) -> None:
-    """Refuse staging env that can trigger real SMS.ir / paid notify traffic."""
+    """Refuse staging env that can trigger real SMS / paid notify traffic.
+
+    Blocks every non-file notify/SMS provider (smsir, webhook, kavenegar, …),
+    any SMS.ir allowlist, and any SMS credentials. Empty provider values are
+    allowed because api.config defaults them to ``file``.
+    """
     notify = (env.get("NOTIFY_PROVIDER") or "").strip().lower()
     sms = (env.get("SMS_PROVIDER") or "").strip().lower()
     allow = (env.get("SMS_IR_ALLOWED_KINDS") or "").strip()
@@ -169,12 +174,12 @@ def assert_staging_notify_safe(env: dict[str, str]) -> None:
     if notify and notify != "file":
         raise SystemExit(
             f"refusing staging notify: NOTIFY_PROVIDER={notify!r} "
-            "(use file to avoid real clinic SMS)"
+            "(use file to avoid real clinic SMS/notify)"
         )
     if sms and sms != "file":
         raise SystemExit(
             f"refusing staging sms: SMS_PROVIDER={sms!r} "
-            "(use file to avoid real SMS.ir traffic)"
+            "(use file to avoid real SMS traffic)"
         )
     if allow:
         raise SystemExit(
@@ -184,6 +189,31 @@ def assert_staging_notify_safe(env: dict[str, str]) -> None:
         raise SystemExit(
             "refusing staging sms: SMS_API_KEY and SMS_SENDER must be empty on staging"
         )
+
+
+def effective_staging_notify_env(
+    file_env: dict[str, str] | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Merge env-file values with process env (process wins after ``set -a; . file``)."""
+    keys = (
+        "NOTIFY_PROVIDER",
+        "SMS_PROVIDER",
+        "SMS_IR_ALLOWED_KINDS",
+        "SMS_API_KEY",
+        "SMS_SENDER",
+    )
+    base = dict(file_env or {})
+    env = environ if environ is not None else os.environ
+    out: dict[str, str] = {}
+    for key in keys:
+        if key in env:
+            out[key] = env.get(key, "")
+        elif key in base:
+            out[key] = base.get(key, "")
+        else:
+            out[key] = ""
+    return out
 
 
 def assert_ci_staging_remote_safe(remote_cmd: str) -> None:
@@ -327,7 +357,11 @@ def _cmd_check_notify(args: argparse.Namespace) -> int:
     path = Path(args.env_file)
     if not path.is_file():
         raise SystemExit(f"refusing staging notify: missing env file {path}")
-    assert_staging_notify_safe(parse_env_file(path))
+    file_env = parse_env_file(path)
+    assert_staging_notify_safe(file_env)
+    # After deploy/serve ``set -a; . env``, process env is authoritative — refuse
+    # inherited live providers even if the file omitted the key.
+    assert_staging_notify_safe(effective_staging_notify_env(file_env))
     # Never print secret values — only confirmation keys.
     print("notify_safe=true")
     print(f"env_file={path}")

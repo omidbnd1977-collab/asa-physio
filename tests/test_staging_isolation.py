@@ -207,6 +207,7 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
     assert "systemctl restart asa-physio\n" not in systemd_arm
 
     assert "ops.staging_isolation" in serve
+    assert "check-notify-safe" in serve
     assert '[ "$ENVNAME" = "staging" ]' in serve
     assert 'PORT="${PORT:-8081}"' in serve
     assert 'BIND_HOST="${BIND_HOST:-127.0.0.1}"' in serve
@@ -215,6 +216,12 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
     assert "--host 0.0.0.0" not in serve
     assert '--host "$BIND_HOST"' in serve
     assert '--port "$PORT"' in serve
+
+    # Safety gates must run before mutating steps / uvicorn start.
+    assert deploy.index("check-notify-safe") < deploy.index("ops/backup.sh")
+    assert deploy.index("check-notify-safe") < deploy.index("python3 -m api.db")
+    assert deploy.index("check-notify-safe") < deploy.index('echo "▸ 7/7 restart"')
+    assert serve.index("check-notify-safe") < serve.index("uvicorn api.main:app")
 
     # Staging rollback forces the staging unit even if UNIT_NAME was inherited.
     assert re.search(
@@ -796,8 +803,13 @@ def test_env_example_has_no_secrets_and_staging_safe_defaults():
     "mutation,match",
     [
         ({"NOTIFY_PROVIDER": "smsir"}, "NOTIFY_PROVIDER"),
+        ({"NOTIFY_PROVIDER": "webhook"}, "NOTIFY_PROVIDER"),
+        ({"NOTIFY_PROVIDER": "telegram"}, "NOTIFY_PROVIDER"),
         ({"SMS_PROVIDER": "smsir"}, "SMS_PROVIDER"),
+        ({"SMS_PROVIDER": "kavenegar"}, "SMS_PROVIDER"),
+        ({"SMS_PROVIDER": "webhook"}, "SMS_PROVIDER"),
         ({"SMS_IR_ALLOWED_KINDS": "booking_admin"}, "SMS_IR_ALLOWED_KINDS"),
+        ({"SMS_IR_ALLOWED_KINDS": "admin_appointment,booked"}, "SMS_IR_ALLOWED_KINDS"),
         ({"SMS_API_KEY": "not-a-real-key"}, "SMS_API_KEY"),
         ({"SMS_SENDER": "3000"}, "SMS_API_KEY|SMS_SENDER"),
     ],
@@ -815,6 +827,51 @@ def test_staging_notify_safe_rejects_dangerous_sms_settings(mutation, match):
     env.update(mutation)
     with pytest.raises(SystemExit, match=match):
         assert_staging_notify_safe(env)
+
+
+def test_check_notify_safe_rejects_inherited_process_env(tmp_path: Path, monkeypatch):
+    """File can look safe while an inherited shell env still enables smsir."""
+    safe = tmp_path / "safe.env"
+    safe.write_text(
+        "SMS_PROVIDER=file\nSMS_IR_ALLOWED_KINDS=\nSMS_API_KEY=\nSMS_SENDER=\n",
+        encoding="utf-8",
+    )
+    # Omit NOTIFY_PROVIDER in file; process still has a live provider.
+    monkeypatch.setenv("NOTIFY_PROVIDER", "smsir")
+    monkeypatch.setenv("SMS_PROVIDER", "file")
+    monkeypatch.delenv("SMS_IR_ALLOWED_KINDS", raising=False)
+    monkeypatch.delenv("SMS_API_KEY", raising=False)
+    monkeypatch.delenv("SMS_SENDER", raising=False)
+    proc = subprocess.run(
+        [PYTHON, str(ISOLATION), "check-notify-safe", "--env-file", str(safe)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "NOTIFY_PROVIDER": "smsir", "SMS_PROVIDER": "file"},
+    )
+    assert proc.returncode != 0
+    assert "NOTIFY_PROVIDER" in (proc.stdout + proc.stderr)
+
+
+def test_staging_settings_boot_refuses_live_sms(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("SECRET_KEY", "x" * 40)
+    monkeypatch.setenv("NOTIFY_PROVIDER", "smsir")
+    monkeypatch.setenv("SMS_PROVIDER", "file")
+    monkeypatch.setenv("SMS_API_KEY", "")
+    monkeypatch.setenv("SMS_SENDER", "")
+    monkeypatch.setenv("SMS_IR_ALLOWED_KINDS", "")
+    import api.config as cfg
+
+    with pytest.raises(RuntimeError, match="not allowed in staging"):
+        importlib.reload(cfg)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("NOTIFY_PROVIDER", "file")
+    monkeypatch.setenv("SMS_PROVIDER", "file")
+    importlib.reload(cfg)
 
 
 def test_cli_check_notify_safe_ok_and_fails_closed(tmp_path: Path):

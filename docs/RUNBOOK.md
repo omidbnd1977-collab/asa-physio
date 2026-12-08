@@ -35,7 +35,7 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 - مسیر کد روی سرور فقط: `/srv/asa-staging` (کلون git جدا؛ هرگز WorkingDirectory یا DB سرویس Production).
 - فایل env محلی روی سرور: `.env.staging` (از روی `.env.example`؛ با `SECRET_KEY` و کانال تحویل پر شود). این فایل در مخزن commit نمی‌شود.
 - در `.env.staging` صریحاً: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها فقط زیر `/srv/asa-staging/data/…`.
-- اطلاع‌رسانی/پیامک Staging فقط sink فایل: `NOTIFY_PROVIDER=file`، `SMS_PROVIDER=file`، `SMS_IR_ALLOWED_KINDS=` خالی، `SMS_API_KEY=` و `SMS_SENDER=` خالی. `ops/deploy.sh staging` با `check-notify-safe` جلوی مقادیر خطرناک را می‌گیرد.
+- اطلاع‌رسانی/پیامک Staging فقط sink فایل: `NOTIFY_PROVIDER=file`، `SMS_PROVIDER=file`، `SMS_IR_ALLOWED_KINDS=` خالی، `SMS_API_KEY=` و `SMS_SENDER=` خالی. کنترل سه‌لایه: `ops/deploy.sh staging` و `ops/serve.sh` با `check-notify-safe`، و boot اپ (`APP_ENV=staging` در `api.config`) هر provider غیر `file` را رد می‌کند.
 - کاربر سیستمی غیر root: `asa-staging`؛ مالکیت کل درخت `/srv/asa-staging` برای همان کاربر.
 - venv مستقل: `/srv/asa-staging/.venv` (نه venv درخت Production).
 - سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — `EnvironmentFile=/srv/asa-staging/.env.staging` اجباری (بدون `-`)، بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.

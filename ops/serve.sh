@@ -22,6 +22,9 @@ if [ "$ENVNAME" = "staging" ]; then
     --bind-host "${BIND_HOST:-}" \
     --unit-name "${UNIT_NAME:-asa-physio-staging}" \
     >/dev/null
+  python3 -m ops.staging_isolation check-notify-safe \
+    --env-file ".env.$ENVNAME" \
+    >/dev/null
   PORT="${PORT:-8081}"
   BIND_HOST="${BIND_HOST:-127.0.0.1}"
 else
