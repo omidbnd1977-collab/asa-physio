@@ -191,6 +191,7 @@ def test_deploy_and_serve_scripts_wire_staging_isolation():
 
     assert "ops.staging_isolation" in deploy
     assert 'UNIT_NAME="asa-physio-staging"' in deploy
+    assert "check-notify-safe" in deploy
     assert "restart_mode=systemd" in deploy
     assert "restart_mode=serve-user" in deploy
     assert "restart_mode=serve" in deploy
@@ -739,7 +740,8 @@ def test_staging_unit_example_is_isolated():
 
     text = UNIT_EXAMPLE.read_text(encoding="utf-8")
     assert "WorkingDirectory=/srv/asa-staging" in text
-    assert "EnvironmentFile=-/srv/asa-staging/.env.staging" in text
+    assert "EnvironmentFile=/srv/asa-staging/.env.staging" in text
+    assert "EnvironmentFile=-/srv/asa-staging/.env.staging" not in text
     assert "--host 127.0.0.1 --port 8081" in text
     assert "User=asa-staging" in text
     assert "Group=asa-staging" in text
@@ -759,7 +761,20 @@ def test_staging_unit_example_rejects_conflicts_directive():
         assert_unit_example_safe(toxic)
 
 
+def test_staging_unit_example_rejects_optional_environment_file():
+    from ops.staging_isolation import assert_unit_example_safe
+
+    text = UNIT_EXAMPLE.read_text(encoding="utf-8").replace(
+        "EnvironmentFile=/srv/asa-staging/.env.staging",
+        "EnvironmentFile=-/srv/asa-staging/.env.staging",
+    )
+    with pytest.raises(SystemExit, match="EnvironmentFile"):
+        assert_unit_example_safe(text)
+
+
 def test_env_example_has_no_secrets_and_staging_safe_defaults():
+    from ops.staging_isolation import assert_staging_notify_safe, parse_env_file
+
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
     assert "SECRET_KEY=" in text
     assert "SECRET_KEY=changeme" not in text
@@ -769,6 +784,93 @@ def test_env_example_has_no_secrets_and_staging_safe_defaults():
     assert "PORT=8080" not in text
     assert "BEGIN " not in text
     assert "PRIVATE KEY" not in text
+    assert "NOTIFY_PROVIDER=file" in text
+    assert "SMS_PROVIDER=file" in text
+    assert re.search(r"^SMS_API_KEY=\s*(#.*)?$", text, flags=re.M)
+    assert re.search(r"^SMS_SENDER=\s*(#.*)?$", text, flags=re.M)
+    assert re.search(r"^SMS_IR_ALLOWED_KINDS=\s*(#.*)?$", text, flags=re.M)
+    assert_staging_notify_safe(parse_env_file(ENV_EXAMPLE))
+
+
+@pytest.mark.parametrize(
+    "mutation,match",
+    [
+        ({"NOTIFY_PROVIDER": "smsir"}, "NOTIFY_PROVIDER"),
+        ({"SMS_PROVIDER": "smsir"}, "SMS_PROVIDER"),
+        ({"SMS_IR_ALLOWED_KINDS": "booking_admin"}, "SMS_IR_ALLOWED_KINDS"),
+        ({"SMS_API_KEY": "not-a-real-key"}, "SMS_API_KEY"),
+        ({"SMS_SENDER": "3000"}, "SMS_API_KEY|SMS_SENDER"),
+    ],
+)
+def test_staging_notify_safe_rejects_dangerous_sms_settings(mutation, match):
+    from ops.staging_isolation import assert_staging_notify_safe
+
+    env = {
+        "NOTIFY_PROVIDER": "file",
+        "SMS_PROVIDER": "file",
+        "SMS_IR_ALLOWED_KINDS": "",
+        "SMS_API_KEY": "",
+        "SMS_SENDER": "",
+    }
+    env.update(mutation)
+    with pytest.raises(SystemExit, match=match):
+        assert_staging_notify_safe(env)
+
+
+def test_cli_check_notify_safe_ok_and_fails_closed(tmp_path: Path):
+    safe = tmp_path / "safe.env"
+    safe.write_text(
+        "NOTIFY_PROVIDER=file\nSMS_PROVIDER=file\nSMS_IR_ALLOWED_KINDS=\n"
+        "SMS_API_KEY=\nSMS_SENDER=\n",
+        encoding="utf-8",
+    )
+    danger = tmp_path / "danger.env"
+    danger.write_text(
+        "NOTIFY_PROVIDER=smsir\nSMS_PROVIDER=file\nSMS_IR_ALLOWED_KINDS=\n"
+        "SMS_API_KEY=\nSMS_SENDER=\n",
+        encoding="utf-8",
+    )
+    ok = subprocess.run(
+        [PYTHON, str(ISOLATION), "check-notify-safe", "--env-file", str(safe)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert "notify_safe=true" in ok.stdout
+    assert "smsir" not in ok.stdout.lower()
+    bad = subprocess.run(
+        [PYTHON, str(ISOLATION), "check-notify-safe", "--env-file", str(danger)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "NOTIFY_PROVIDER" in (bad.stdout + bad.stderr)
+
+
+def test_cli_check_unit_example_ok():
+    proc = subprocess.run(
+        [PYTHON, str(ISOLATION), "check-unit-example", "--unit-file", str(UNIT_EXAMPLE)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "unit_safe=true" in proc.stdout
+
+
+def test_runbook_documents_health_and_ready_checks():
+    runbook = RUNBOOK.read_text(encoding="utf-8")
+    assert "## Health و Ready" in runbook
+    assert "/api/healthz" in runbook
+    assert "/api/readyz" in runbook
+    assert "127.0.0.1:8081" in runbook
+    assert "notify_provider=file" in runbook
+    assert "check-notify-safe" in runbook
 
 
 def test_serve_staging_defaults_reject_port_8080(tmp_path: Path):

@@ -115,14 +115,74 @@ def assert_unit_example_safe(unit_text: str) -> None:
         f"Conflicts={PRODUCTION_UNIT}.service",
         "/opt/asa-physio/.venv",
         "/usr/bin/python3 -m uvicorn",
+        "EnvironmentFile=-/srv/asa-staging/.env.staging",
     ):
         if needle in unit_text:
             raise SystemExit(f"refusing staging unit: dangerous directive {needle!r}")
     if "User=asa-staging" not in unit_text or "Group=asa-staging" not in unit_text:
         raise SystemExit("refusing staging unit: dedicated User=/Group=asa-staging required")
+    if "EnvironmentFile=/srv/asa-staging/.env.staging" not in unit_text:
+        raise SystemExit(
+            "refusing staging unit: required EnvironmentFile=/srv/asa-staging/.env.staging "
+            "(no leading '-')"
+        )
+    if "--host 127.0.0.1 --port 8081" not in unit_text:
+        raise SystemExit("refusing staging unit: ExecStart must bind 127.0.0.1:8081")
     if STAGING_VENV_PYTHON not in unit_text:
         raise SystemExit(
             f"refusing staging unit: ExecStart must use isolated {STAGING_VENV_PYTHON}"
+        )
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE lines like a simple dotenv / bash-sourced env.
+
+    Strips unquoted trailing `# …` comments so values match `set -a; . file`.
+    Never logs values (caller decides what to print).
+    """
+    vals: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        # Unquoted value: drop shell-style inline `# …` comment before strip
+        # so `KEY=   # comment` becomes empty (matches `set -a; . file`).
+        if value.lstrip()[:1] not in ("'", '"'):
+            cut = value.find(" #")
+            if cut != -1:
+                value = value[:cut]
+            elif value.lstrip().startswith("#"):
+                value = ""
+        vals[key.strip()] = value.strip().strip("'").strip('"')
+    return vals
+
+
+def assert_staging_notify_safe(env: dict[str, str]) -> None:
+    """Refuse staging env that can trigger real SMS.ir / paid notify traffic."""
+    notify = (env.get("NOTIFY_PROVIDER") or "").strip().lower()
+    sms = (env.get("SMS_PROVIDER") or "").strip().lower()
+    allow = (env.get("SMS_IR_ALLOWED_KINDS") or "").strip()
+    api_key = (env.get("SMS_API_KEY") or "").strip()
+    sender = (env.get("SMS_SENDER") or "").strip()
+
+    if notify and notify != "file":
+        raise SystemExit(
+            f"refusing staging notify: NOTIFY_PROVIDER={notify!r} "
+            "(use file to avoid real clinic SMS)"
+        )
+    if sms and sms != "file":
+        raise SystemExit(
+            f"refusing staging sms: SMS_PROVIDER={sms!r} "
+            "(use file to avoid real SMS.ir traffic)"
+        )
+    if allow:
+        raise SystemExit(
+            "refusing staging sms: SMS_IR_ALLOWED_KINDS must be empty on staging"
+        )
+    if api_key or sender:
+        raise SystemExit(
+            "refusing staging sms: SMS_API_KEY and SMS_SENDER must be empty on staging"
         )
 
 
@@ -263,6 +323,25 @@ def _cmd_ownership(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_notify(args: argparse.Namespace) -> int:
+    path = Path(args.env_file)
+    if not path.is_file():
+        raise SystemExit(f"refusing staging notify: missing env file {path}")
+    assert_staging_notify_safe(parse_env_file(path))
+    # Never print secret values — only confirmation keys.
+    print("notify_safe=true")
+    print(f"env_file={path}")
+    return 0
+
+
+def _cmd_check_unit(args: argparse.Namespace) -> int:
+    path = Path(args.unit_file)
+    assert_unit_example_safe(path.read_text(encoding="utf-8"))
+    print("unit_safe=true")
+    print(f"unit_file={path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Staging vs production isolation guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -279,6 +358,27 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Require cwd == {STAGING_ROOT}",
     )
     p.set_defaults(func=_cmd_check)
+
+    n = sub.add_parser(
+        "check-notify-safe",
+        help="Refuse staging env that can send real SMS.ir / paid notify traffic",
+    )
+    n.add_argument(
+        "--env-file",
+        default=".env.staging",
+        help="Path to staging env file (values are never printed)",
+    )
+    n.set_defaults(func=_cmd_check_notify)
+
+    u = sub.add_parser(
+        "check-unit-example",
+        help="Validate checked-in asa-physio-staging.service.example isolation contract",
+    )
+    u.add_argument(
+        "--unit-file",
+        default=str(Path(__file__).resolve().parent / "asa-physio-staging.service.example"),
+    )
+    u.set_defaults(func=_cmd_check_unit)
 
     o = sub.add_parser(
         "ensure-staging-ownership",

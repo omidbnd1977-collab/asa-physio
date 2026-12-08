@@ -35,9 +35,10 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 - مسیر کد روی سرور فقط: `/srv/asa-staging` (کلون git جدا؛ هرگز WorkingDirectory یا DB سرویس Production).
 - فایل env محلی روی سرور: `.env.staging` (از روی `.env.example`؛ با `SECRET_KEY` و کانال تحویل پر شود). این فایل در مخزن commit نمی‌شود.
 - در `.env.staging` صریحاً: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها فقط زیر `/srv/asa-staging/data/…`.
+- اطلاع‌رسانی/پیامک Staging فقط sink فایل: `NOTIFY_PROVIDER=file`، `SMS_PROVIDER=file`، `SMS_IR_ALLOWED_KINDS=` خالی، `SMS_API_KEY=` و `SMS_SENDER=` خالی. `ops/deploy.sh staging` با `check-notify-safe` جلوی مقادیر خطرناک را می‌گیرد.
 - کاربر سیستمی غیر root: `asa-staging`؛ مالکیت کل درخت `/srv/asa-staging` برای همان کاربر.
 - venv مستقل: `/srv/asa-staging/.venv` (نه venv درخت Production).
-- سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.
+- سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — `EnvironmentFile=/srv/asa-staging/.env.staging` اجباری (بدون `-`)، بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.
 - اگر CI با SSH به‌صورت root وصل شود: ترتیب اجباری این است — (1) `git fetch`/`git pull` فقط با `sudo -u asa-staging env GIT_TERMINAL_PROMPT=0` (بدون `safe.directory=*` و بدون credential متعلق به root)، (2) سپس همان session با کاربر SSH (معمولاً root) `ops/deploy.sh staging` را اجرا می‌کند، (3) قبل از restart مالکیت `data/`، `releases/` و `.git` به `asa-staging` برمی‌گردد، (4) uvicorn هرگز به‌عنوان root بالا نمی‌آید (systemd یا `sudo -u asa-staging`).
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
 - روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، سپس:
@@ -99,11 +100,31 @@ ops/deploy.sh staging
 | تست‌ها | `make test` |
 | سنجش گلوگاه | `make loadtest` |
 
+## Health و Ready (Staging و Production)
+
+هر دو endpoint بدون auth هستند؛ روی Staging فقط از loopback (`127.0.0.1:8081`) صدا بزنید.
+
+| Endpoint | معنی | موفق | ناموفق |
+|---|---|---|---|
+| `GET /api/healthz` | فرآیند زنده است (بدون وابستگی به DB) | HTTP 200 و `"ok": true` | اتصال رد شود / سرویس پایین |
+| `GET /api/readyz` | DB خوانده می‌شود + وضعیت breaker + `notify_provider` | HTTP 200 و `"ok": true` و `db.ok=true` | HTTP 503 یا `db.ok=false` |
+
+نمونهٔ تست Staging روی VPS (پس از start تأییدشدهٔ unit؛ این agent سرویس را start نمی‌کند):
+
+```bash
+curl -fsS http://127.0.0.1:8081/api/healthz
+curl -fsS http://127.0.0.1:8081/api/readyz
+# انتظار: healthz → ok/version/env=staging
+# انتظار: readyz → ok، db.migrations برابر SCHEMA مورد انتظار، notify_provider=file
+```
+
+Production معادل همان مسیرها روی `127.0.0.1:8080` است. Deploy Staging پس از restart، `readyz` را روی `PORT` همان env چک می‌کند.
+
 ## وقتی چیزی خراب شد
 
 1. **کد پیگیری را از کاربر بگیرید** (در پیام خطا نشان داده می‌شود) و در لاگ‌ها جست‌وجو کنید:
    `grep '<trace_id>' data/staging.log`
-2. `curl /api/readyz` — وضعیت پایگاه‌داده و قطع‌کننده را می‌گوید.
+2. `curl /api/readyz` — وضعیت پایگاه‌داده و قطع‌کننده را می‌گوید (جزئیات بالا).
 3. `data/alerts.log` — هر خطای مدیریت‌نشده با همان کد پیگیری اینجاست.
 4. اگر قطع‌کننده باز مانده: پنل → وضعیت سامانه → «بستن قطع‌کننده».
 5. اگر انتشار اخیر مقصر است، از **باندل خارجی** برگردید (نه `APP_REPO/ops/rollback.sh`):

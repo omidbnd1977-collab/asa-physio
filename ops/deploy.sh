@@ -31,6 +31,10 @@ if [[ "$ENVNAME" == "staging" ]]; then
     --unit-name "$UNIT_NAME" \
     "${REQUIRE_ARGS[@]}" \
     >/dev/null
+  # Fail closed if .env.staging can send real SMS.ir / paid notify traffic.
+  python3 -m ops.staging_isolation check-notify-safe \
+    --env-file ".env.$ENVNAME" \
+    >/dev/null
   PORT="${PORT:-8081}"
   BIND_HOST="${BIND_HOST:-127.0.0.1}"
   echo "   staging_isolation ok (PORT=$PORT BIND_HOST=$BIND_HOST UNIT=$UNIT_NAME)"
