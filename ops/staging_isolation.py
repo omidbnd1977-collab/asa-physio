@@ -1,0 +1,157 @@
+"""Fail-closed guards that keep Staging off the Production tree and port.
+
+Production paths (/opt/asa-physio, asa-physio.service, :8080, data/asa.db under
+the production tree) must never be targeted by ENVNAME=staging deploy/serve.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+PRODUCTION_ROOT = Path("/opt/asa-physio")
+STAGING_ROOT = Path("/srv/asa-staging")
+PRODUCTION_UNIT = "asa-physio"
+STAGING_UNIT = "asa-physio-staging"
+PRODUCTION_PORT = 8080
+STAGING_PORT = 8081
+
+
+def _resolve(path: Path, *, base: Path | None = None) -> Path:
+    p = path.expanduser()
+    if not p.is_absolute() and base is not None:
+        p = base / p
+    try:
+        return p.resolve(strict=False)
+    except OSError:
+        return p.absolute()
+
+
+def is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def assert_staging_cwd(cwd: Path, *, require_staging_root: bool) -> None:
+    root = _resolve(cwd)
+    if is_under(root, PRODUCTION_ROOT) or root == PRODUCTION_ROOT:
+        raise SystemExit(f"refusing staging: working directory is inside production tree ({root})")
+    if require_staging_root and root != STAGING_ROOT:
+        raise SystemExit(
+            f"refusing staging: REQUIRE_STAGING_ROOT set but cwd is {root}, expected {STAGING_ROOT}"
+        )
+
+
+def assert_staging_db_path(db_path: str | Path, *, cwd: Path) -> Path:
+    resolved = _resolve(Path(db_path), base=cwd)
+    if is_under(resolved, PRODUCTION_ROOT) or resolved == PRODUCTION_ROOT / "data" / "asa.db":
+        raise SystemExit(f"refusing staging: DB_PATH points at production database ({resolved})")
+    return resolved
+
+
+def assert_staging_port(port: str | int | None) -> int:
+    if port is None or str(port).strip() == "":
+        return STAGING_PORT
+    try:
+        value = int(str(port).strip())
+    except ValueError as exc:
+        raise SystemExit(f"refusing staging: invalid PORT={port!r}") from exc
+    if value == PRODUCTION_PORT:
+        raise SystemExit(
+            f"refusing staging: PORT={PRODUCTION_PORT} is reserved for production; "
+            f"use {STAGING_PORT}"
+        )
+    return value
+
+
+def assert_staging_bind_host(bind_host: str | None) -> str:
+    host = (bind_host or "").strip() or "127.0.0.1"
+    public_binds = {".".join(("0", "0", "0", "0")), "::", "[::]"}
+    if host in public_binds:
+        # Soft preference: allow override only with explicit escape hatch.
+        if os.environ.get("ALLOW_STAGING_PUBLIC_BIND") == "YES":
+            return host
+        raise SystemExit(
+            "refusing staging: BIND_HOST must be 127.0.0.1 "
+            "(set ALLOW_STAGING_PUBLIC_BIND=YES to override)"
+        )
+    return host
+
+
+def staging_unit_name(unit_name: str | None = None) -> str:
+    name = (unit_name or "").strip() or STAGING_UNIT
+    if name == PRODUCTION_UNIT or name == f"{PRODUCTION_UNIT}.service":
+        raise SystemExit(
+            f"refusing staging: UNIT_NAME={name} is the production unit; use {STAGING_UNIT}"
+        )
+    return name.removesuffix(".service")
+
+
+def check_staging_env(
+    *,
+    cwd: Path,
+    db_path: str | Path,
+    port: str | int | None,
+    bind_host: str | None = None,
+    unit_name: str | None = None,
+    require_staging_root: bool = False,
+) -> dict[str, object]:
+    assert_staging_cwd(cwd, require_staging_root=require_staging_root)
+    resolved_db = assert_staging_db_path(db_path, cwd=cwd)
+    resolved_port = assert_staging_port(port)
+    resolved_bind = assert_staging_bind_host(bind_host)
+    unit = staging_unit_name(unit_name)
+    return {
+        "cwd": str(_resolve(cwd)),
+        "db_path": str(resolved_db),
+        "port": resolved_port,
+        "bind_host": resolved_bind,
+        "unit_name": unit,
+        "staging_root": str(STAGING_ROOT),
+        "production_root": str(PRODUCTION_ROOT),
+    }
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    require = bool(args.require_staging_root) or os.environ.get("REQUIRE_STAGING_ROOT") == "1"
+    info = check_staging_env(
+        cwd=Path(args.cwd),
+        db_path=args.db_path,
+        port=args.port,
+        bind_host=args.bind_host,
+        unit_name=args.unit_name,
+        require_staging_root=require,
+    )
+    for key, value in info.items():
+        print(f"{key}={value}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Staging vs production isolation guards")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("check-staging", help="Validate staging deploy/serve parameters")
+    p.add_argument("--cwd", default=os.getcwd())
+    p.add_argument("--db-path", default=os.environ.get("DB_PATH", "data/asa.db"))
+    p.add_argument("--port", default=os.environ.get("PORT"))
+    p.add_argument("--bind-host", default=os.environ.get("BIND_HOST"))
+    p.add_argument("--unit-name", default=os.environ.get("UNIT_NAME", STAGING_UNIT))
+    p.add_argument(
+        "--require-staging-root",
+        action="store_true",
+        help=f"Require cwd == {STAGING_ROOT}",
+    )
+    p.set_defaults(func=_cmd_check)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

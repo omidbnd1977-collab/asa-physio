@@ -58,7 +58,14 @@ echo "   rollback_script=${SELF}"
 echo "   rollback_guards=${GUARDS_PY}"
 
 ENVNAME="${ENVNAME:-staging}"
-UNIT_NAME="${UNIT_NAME:-asa-physio}"
+# Unit defaults are env-specific so a staging rollback cannot restart production.
+if [[ "$ENVNAME" == "production" ]]; then
+  UNIT_NAME="${UNIT_NAME:-asa-physio}"
+elif [[ "$ENVNAME" == "staging" ]]; then
+  UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"
+else
+  UNIT_NAME="${UNIT_NAME:-asa-physio}"
+fi
 EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-22}"
 FORBID_GIT_SHA="${FORBID_GIT_SHA:-39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635}"
 FORCE_INCOMPATIBLE_ROLLBACK="${FORCE_INCOMPATIBLE_ROLLBACK:-}"
@@ -142,9 +149,28 @@ echo "$TARGET" > CURRENT_RELEASE
 echo "rollback_install_ok=${TARGET}"
 echo "   note: code install verified; health checks follow after restart (separate outcome)"
 
-PORT="${PORT:-8080}"
+if [[ "$ENVNAME" == "staging" ]]; then
+  PORT="${PORT:-8081}"
+  python3 -m ops.staging_isolation check-staging \
+    --cwd "$(pwd -P)" \
+    --db-path "${DB_PATH:-data/asa.db}" \
+    --port "$PORT" \
+    --bind-host "${BIND_HOST:-127.0.0.1}" \
+    --unit-name "$UNIT_NAME" \
+    >/dev/null \
+    || die "staging isolation check failed — refusing rollback restart"
+else
+  PORT="${PORT:-8080}"
+fi
 if [[ "$ENVNAME" == "production" || "${ROLLBACK_SYSTEMD:-}" == "1" ]]; then
   command -v systemctl >/dev/null 2>&1 || die "systemctl required for production rollback"
+  [[ "$UNIT_NAME" != "asa-physio-staging" ]] || die "production rollback cannot use staging unit"
+  log "restart via systemctl ($UNIT_NAME)"
+  sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
+elif [[ "$ENVNAME" == "staging" ]] \
+  && command -v systemctl >/dev/null 2>&1 \
+  && systemctl cat "${UNIT_NAME}.service" >/dev/null 2>&1; then
+  [[ "$UNIT_NAME" != "asa-physio" ]] || die "staging rollback cannot restart production unit"
   log "restart via systemctl ($UNIT_NAME)"
   sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
 else

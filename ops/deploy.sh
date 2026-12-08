@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Layer 05 — one command, reproducible, with a release trail for rollback.
-#   ops/deploy.sh [staging|production]
+#   ops/deploy.sh [staging|production|drill]
+#
+# Staging is isolated from Production:
+#   tree /srv/asa-staging, PORT 8081, unit asa-physio-staging, local data/ under that tree.
+# Production RC-2 must use ops/deploy_production_pin.sh (external bundle), not this script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ENVNAME="${1:-staging}"
@@ -11,6 +15,25 @@ echo "▸ 1/7 preflight"
 [ -f ".env.$ENVNAME" ] || { echo "missing .env.$ENVNAME (copy .env.example)" >&2; exit 1; }
 set -a; . "./.env.$ENVNAME"; set +a
 : "${SECRET_KEY:?SECRET_KEY must be set}"
+
+if [[ "$ENVNAME" == "staging" ]]; then
+  REQUIRE_ARGS=()
+  if [[ "${REQUIRE_STAGING_ROOT:-}" == "1" ]]; then
+    REQUIRE_ARGS+=(--require-staging-root)
+  fi
+  python3 -m ops.staging_isolation check-staging \
+    --cwd "$(pwd -P)" \
+    --db-path "${DB_PATH:-data/asa.db}" \
+    --port "${PORT:-}" \
+    --bind-host "${BIND_HOST:-}" \
+    --unit-name "${UNIT_NAME:-asa-physio-staging}" \
+    "${REQUIRE_ARGS[@]}" \
+    >/dev/null
+  PORT="${PORT:-8081}"
+  BIND_HOST="${BIND_HOST:-127.0.0.1}"
+  UNIT_NAME="${UNIT_NAME:-asa-physio-staging}"
+  echo "   staging_isolation ok (PORT=$PORT BIND_HOST=$BIND_HOST UNIT=$UNIT_NAME)"
+fi
 
 echo "▸ 2/7 checks"
 ruff check api tests build_static.py
@@ -39,7 +62,19 @@ echo "$REL" > CURRENT_RELEASE
 ls -1t releases 2>/dev/null | tail -n +6 | xargs -r -I{} rm -rf "releases/{}"
 
 echo "▸ 7/7 restart"
-ops/serve.sh restart "$ENVNAME"
+if [[ "$ENVNAME" == "staging" ]] \
+  && command -v systemctl >/dev/null 2>&1 \
+  && systemctl cat "${UNIT_NAME}.service" >/dev/null 2>&1; then
+  # Never restart asa-physio (production) from a staging deploy.
+  if [[ "$UNIT_NAME" == "asa-physio" ]]; then
+    echo "✘ refusing to systemctl restart production unit from staging deploy" >&2
+    exit 1
+  fi
+  echo "   restart via systemctl ($UNIT_NAME)"
+  sudo systemctl restart "$UNIT_NAME"
+else
+  ops/serve.sh restart "$ENVNAME"
+fi
 sleep 2
 curl -fsS "http://127.0.0.1:${PORT:-8080}/api/readyz" >/dev/null \
   && echo "✔ deployed $REL to $ENVNAME" \

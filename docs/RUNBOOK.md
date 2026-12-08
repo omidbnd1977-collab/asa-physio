@@ -13,16 +13,31 @@ make serve                        # اجرا روی PORT
 
 سایت روی `/` و پنل کارکنان روی `/admin`.
 
+## جداسازی Staging از Production
+
+| | Staging | Production |
+|---|---|---|
+| مسیر کد | `/srv/asa-staging` | `/opt/asa-physio` |
+| سرویس systemd | `asa-physio-staging.service` | `asa-physio.service` |
+| پورت | `8081` (فقط `127.0.0.1`) | `8080` |
+| دیتابیس / بکاپ / آپلود / PID / لاگ | زیر `/srv/asa-staging/data/…` | زیر `/opt/asa-physio/data/…` |
+| Deploy | `ops/deploy.sh staging` (+ CI) | فقط مسیر پین `deploy_production_pin.sh` |
+| env | `.env.staging` (روی سرور؛ commit نشود) | `.env.production` |
+
+`ops/staging_isolation.py` قبل از deploy/serve/rollback مربوط به staging جلوی اشاره به `/opt/asa-physio`، پورت `8080`، یا unit تولیدی `asa-physio` را می‌گیرد. الگوی unit: `ops/asa-physio-staging.service.example`.
+
 ## Deploy خودکار Staging از GitHub Actions
 
 Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push به `main`** و فقط بعد از موفقیت job `check` (`needs: check`) اجرا می‌شود. Production و مسیر پین Production از این job جدا هستند و اینجا deploy نمی‌شوند.
 
 ### پیش‌نیاز سرور Staging
 
-- مسیر کد روی سرور: `/srv/asa` (کلون git با remote به همین مخزن).
-- فایل env محلی روی سرور: `.env.staging` (از روی `.env.example` ساخته و با `SECRET_KEY` و کانال تحویل پر شده باشد). این فایل در مخزن commit نمی‌شود.
+- مسیر کد روی سرور: `/srv/asa-staging` (کلون git با remote به همین مخزن؛ نه `/opt/asa-physio` و نه `/srv/asa`).
+- فایل env محلی روی سرور: `.env.staging` (از روی `.env.example`؛ با `SECRET_KEY` و کانال تحویل پر شود). این فایل در مخزن commit نمی‌شود.
+- در `.env.staging` حداقل: `APP_ENV=staging`، `PORT=8081`، `BIND_HOST=127.0.0.1`، و مسیرهای نسبی `DB_PATH` / `BACKUP_DIR` / `UPLOAD_DIR` / لاگ‌ها زیر همان درخت staging.
+- سرویس: نصب `asa-physio-staging.service` از روی `ops/asa-physio-staging.service.example`.
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
-- روی سرور: `git fetch`/`git pull --ff-only` روی `origin/main` و اجرای `ops/deploy.sh staging` باید بدون تعامل دستی ممکن باشد.
+- روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، `git fetch`/`git pull --ff-only` روی `origin/main` و سپس `ops/deploy.sh staging`.
 
 ### Secrets در GitHub Environment `staging`
 
@@ -39,7 +54,8 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 ### آنچه روی سرور اجرا می‌شود
 
 ```bash
-cd /srv/asa
+cd /srv/asa-staging
+export REQUIRE_STAGING_ROOT=1
 git fetch origin main
 git pull --ff-only origin main
 ops/deploy.sh staging
@@ -54,7 +70,7 @@ ops/deploy.sh staging
 | انتشار Production (RC-2) | **فقط** مسیر پین: استخراج bundle → pre-rc2-live snapshot (schema 22) → git archive/stage → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
-| Deploy خودکار Staging (CI) | بعد از سبز شدن job `check` روی push به `main`، job `deploy to staging` با SSH واقعی به `/srv/asa` می‌رود (نه echo نمایشی) |
+| Deploy خودکار Staging (CI) | بعد از سبز شدن job `check` روی push به `main`، job `deploy to staging` با SSH واقعی فقط به `/srv/asa-staging` می‌رود |
 | بازگشت به نسخه‌ی قبل | از باندل: `APP_REPO=… GUARDS_PY=$PIN_BUNDLE_DIR/production_pin_guards.py bash $PIN_BUNDLE_DIR/rollback.sh <id>` — نه `ops/rollback.sh` داخل APP_REPO؛ فقط `SCHEMA_MIGRATIONS=22`؛ Production با systemctl |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
