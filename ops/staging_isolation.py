@@ -136,15 +136,33 @@ def assert_ci_staging_remote_safe(remote_cmd: str) -> None:
             "refusing staging CI remote: do not set git safe.directory; "
             "run git as asa-staging instead"
         )
-    if "sudo -u asa-staging git fetch" not in text:
-        raise SystemExit("refusing staging CI remote: git fetch must run as `sudo -u asa-staging`")
-    if "sudo -u asa-staging git pull" not in text:
-        raise SystemExit("refusing staging CI remote: git pull must run as `sudo -u asa-staging`")
+    # Never embed tokens/passwords in the remote command string.
+    if re.search(r"(ghp_|github_pat_|x-access-token:|Authorization:)", text, flags=re.I):
+        raise SystemExit("refusing staging CI remote: credentials must not appear in the command")
+    # Git as tree owner, non-interactive (no root credential helper prompts).
+    if "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch" not in text:
+        raise SystemExit(
+            "refusing staging CI remote: git fetch must run as "
+            "`sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch`"
+        )
+    if "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull" not in text:
+        raise SystemExit(
+            "refusing staging CI remote: git pull must run as "
+            "`sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull`"
+        )
     # Bare git after ; / && / newline would run as the SSH login user (often root).
     if re.search(r"(?:;|&&|\n)\s*git\s+", text):
         raise SystemExit(
             "refusing staging CI remote: bare git must not run as the SSH login user; "
             "use `sudo -u asa-staging git …`"
+        )
+    # After git as asa-staging, deploy continues as the SSH login user (often root).
+    if not re.search(
+        r"sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull[^;]*;\s*ops/deploy\.sh staging",
+        text,
+    ):
+        raise SystemExit(
+            "refusing staging CI remote: ops/deploy.sh staging must run after asa-staging git pull"
         )
 
 

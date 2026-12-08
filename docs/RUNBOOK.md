@@ -38,10 +38,25 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 - کاربر سیستمی غیر root: `asa-staging`؛ مالکیت کل درخت `/srv/asa-staging` برای همان کاربر.
 - venv مستقل: `/srv/asa-staging/.venv` (نه venv درخت Production).
 - سرویس: `asa-physio-staging.service` از `ops/asa-physio-staging.service.example` — بدون `Conflicts=` و بدون stop/restart روی `asa-physio.service`.
-- اگر CI با SSH به‌صورت root deploy کند: `git fetch`/`git pull` فقط با `sudo -u asa-staging` اجرا می‌شود (بدون `safe.directory=*`). سپس `ops/deploy.sh staging` مالکیت `data/`، `releases/` و `.git` را برای `asa-staging` درست می‌کند و uvicorn را هرگز به‌عنوان root بالا نمی‌آورد (systemd یا `sudo -u asa-staging`).
+- اگر CI با SSH به‌صورت root وصل شود: ترتیب اجباری این است — (1) `git fetch`/`git pull` فقط با `sudo -u asa-staging env GIT_TERMINAL_PROMPT=0` (بدون `safe.directory=*` و بدون credential متعلق به root)، (2) سپس همان session با کاربر SSH (معمولاً root) `ops/deploy.sh staging` را اجرا می‌کند، (3) قبل از restart مالکیت `data/`، `releases/` و `.git` به `asa-staging` برمی‌گردد، (4) uvicorn هرگز به‌عنوان root بالا نمی‌آید (systemd یا `sudo -u asa-staging`).
 - دسترسی SSH برای کاربر deploy به‌صورت `user@host`، با کلید خصوصی متناظر.
 - روی سرور: با `REQUIRE_STAGING_ROOT=1` فقط از `/srv/asa-staging`، سپس:
-  `sudo -u asa-staging git fetch origin main && sudo -u asa-staging git pull --ff-only origin main && ops/deploy.sh staging`
+  `sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch origin main && sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main && ops/deploy.sh staging`
+
+### احراز هویت Git برای کاربر `asa-staging`
+
+مخزن GitHub فعلی `omidbnd1977-collab/asa-physio` **public** است؛ بنابراین اگر `origin` روی سرور به‌صورت HTTPS باشد (`https://github.com/omidbnd1977-collab/asa-physio.git`)، کاربر `asa-staging` برای `fetch`/`pull` به credential نیاز ندارد و نباید از credential متعلق به root استفاده کند.
+
+قبل از اولین Deploy خودکار، روی VPS (دستی، خارج از این agent) بررسی کنید:
+
+```bash
+sudo -u asa-staging -H bash -lc 'cd /srv/asa-staging && git remote -v && GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin main'
+```
+
+- اگر `origin` از نوع HTTPS به مخزن public باشد و دستور بالا بدون prompt موفق شود → تنظیم درست است.
+- اگر `origin` از نوع SSH است (`git@github.com:…`) یا مخزن private شود: یک **Deploy Key فقط‌خواندنی** مخصوص Staging بسازید و فقط در home کاربر `asa-staging` قرار دهید (مثلاً `/home/asa-staging/.ssh/` یا معادل system user)، با `chmod 600`، و `core.sshCommand`/`IdentityFile` فقط برای همان کاربر. از اشتراک‌گذاری کلید root یا `~/.git-credentials` مربوط به root خودداری کنید.
+- Token/PAT را هرگز در Git، URLی `origin` داخل مخزن، یا فایل‌های commit‌شده نگذارید. اگر PAT لازم شد، فقط روی سرور با مالکیت `asa-staging` و permission محدود خارج از درخت Git نگه دارید.
+- `GIT_TERMINAL_PROMPT=0` در CI باعث fail-closed می‌شود اگر credential موجود نباشد (به‌جای hang روی prompt).
 
 ### Secrets در GitHub Environment `staging`
 
@@ -60,8 +75,8 @@ Job `deploy to staging` در `.github/workflows/ci.yml` فقط روی **push ب�
 ```bash
 cd /srv/asa-staging
 export REQUIRE_STAGING_ROOT=1
-sudo -u asa-staging git fetch origin main
-sudo -u asa-staging git pull --ff-only origin main
+sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch origin main
+sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main
 ops/deploy.sh staging
 ```
 

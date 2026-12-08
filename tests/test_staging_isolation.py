@@ -662,8 +662,9 @@ def test_ci_staging_job_targets_asa_staging_only():
     assert "cd /srv/asa-staging" in staging
     assert "REQUIRE_STAGING_ROOT=1" in staging
     assert "ops/deploy.sh staging" in staging
-    assert "sudo -u asa-staging git fetch origin main" in staging
-    assert "sudo -u asa-staging git pull --ff-only origin main" in staging
+    assert "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch origin main" in staging
+    assert "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main" in staging
+    assert "ops/deploy.sh staging" in staging
     assert "safe.directory" not in staging
     assert "cd /srv/asa;" not in staging
     assert "/opt/asa-physio" not in staging
@@ -673,20 +674,47 @@ def test_ci_staging_job_targets_asa_staging_only():
     # Extract the remote SSH payload (last double-quoted remote command).
     remote = staging[staging.rindex('"set -eu;') : staging.rindex('"') + 1].strip('"')
     assert_ci_staging_remote_safe(remote)
+    # Order: asa-staging git pull, then root/login-user deploy.
+    pull_at = remote.index("sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull")
+    deploy_at = remote.index("ops/deploy.sh staging")
+    assert pull_at < deploy_at
 
 
 def test_ci_staging_remote_rejects_root_git_and_safe_directory_star():
     from ops.staging_isolation import assert_ci_staging_remote_safe
 
-    with pytest.raises(SystemExit, match="asa-staging"):
+    with pytest.raises(SystemExit, match="asa-staging|GIT_TERMINAL_PROMPT"):
         assert_ci_staging_remote_safe(
             "set -eu; cd /srv/asa-staging; git fetch origin main; git pull --ff-only origin main"
         )
     with pytest.raises(SystemExit, match="safe.directory"):
         assert_ci_staging_remote_safe(
-            "set -eu; cd /srv/asa-staging; git -c safe.directory=* fetch origin main; "
-            "sudo -u asa-staging git pull --ff-only origin main"
+            "set -eu; cd /srv/asa-staging; "
+            "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git -c safe.directory=* fetch origin main; "
+            "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main; "
+            "ops/deploy.sh staging"
         )
+    with pytest.raises(SystemExit, match="credentials"):
+        assert_ci_staging_remote_safe(
+            "set -eu; cd /srv/asa-staging; "
+            "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git fetch origin main; "
+            "sudo -u asa-staging env GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main; "
+            "TOKEN=ghp_example ops/deploy.sh staging"
+        )
+
+
+def test_runbook_documents_staging_git_auth_without_secrets():
+    runbook = RUNBOOK.read_text(encoding="utf-8")
+    isolation = (ROOT / "ops" / "staging_isolation.py").read_text(encoding="utf-8")
+    deploy = DEPLOY_SH.read_text(encoding="utf-8")
+    assert "احراز هویت Git برای کاربر `asa-staging`" in runbook
+    assert "GIT_TERMINAL_PROMPT=0" in runbook
+    assert "Deploy Key" in runbook
+    assert "public" in runbook.lower()
+    assert "ghp_" not in runbook
+    assert "github_pat_" not in runbook
+    assert "ensure-staging-ownership" in deploy
+    assert '".git"' in isolation
 
 
 def test_runbook_staging_paths_match_ci():
