@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 
 import pytest
 
-from tests.test_portal import NID_A, PNG, reg_form, tomorrow
+from tests.test_portal import NID_A, PNG, next_open_weekday, reg_form, tomorrow
 
 
 @pytest.fixture()
@@ -179,10 +178,18 @@ class TestVisitDocumentsBooking:
         assert link_after == link_before
 
     def test_second_visit_keeps_first_visit_docs(self, client, patient):
+        # Pick two distinct open weekdays (skip weekly Friday closures).
+        day1 = next_open_weekday()
+        day2 = next_open_weekday(exclude=day1)
+        assert day1 != day2
+
+        from api import repo
+        from api.policies import SYSTEM
+
         first = client.post(
             "/api/portal/appointments",
             data={
-                "slot_date": tomorrow(),
+                "slot_date": day1,
                 "slot_time": "16:00",
                 "note": "مراجعه اول",
                 "mri_link": "https://example.com/mri/v1",
@@ -190,7 +197,18 @@ class TestVisitDocumentsBooking:
             files={"docs": ("a.png", io.BytesIO(PNG), "image/png")},
         )
         assert first.status_code == 201, first.text
-        day2 = (dt.date.fromisoformat(tomorrow()) + dt.timedelta(days=1)).isoformat()
+        first_body = first.json()
+        assert len(first_body["documents"]) == 2
+        first_docs = {
+            (d["kind"], d.get("mri_link") or "", d.get("original_name") or "")
+            for d in first_body["documents"]
+        }
+        assert ("mri_link", "https://example.com/mri/v1", "") in first_docs
+        assert any(k == "med_photo" and name == "a.png" for k, _link, name in first_docs)
+        first_appt = repo.select(
+            SYSTEM, "appointments", where="public_id = ?", params=[first_body["code"]], limit=1
+        )[0]["id"]
+
         second = client.post(
             "/api/portal/appointments",
             data={
@@ -202,18 +220,37 @@ class TestVisitDocumentsBooking:
             files={"docs": ("b.png", io.BytesIO(PNG), "image/png")},
         )
         assert second.status_code == 201, second.text
-
-        from api import repo
-        from api.policies import SYSTEM
+        second_body = second.json()
+        assert len(second_body["documents"]) == 2
+        second_appt = repo.select(
+            SYSTEM, "appointments", where="public_id = ?", params=[second_body["code"]], limit=1
+        )[0]["id"]
+        assert second_appt != first_appt
 
         all_docs = repo.select(SYSTEM, "appointment_documents")
         assert len(all_docs) == 4  # 2 files + 2 links
         by_appt = {}
         for d in all_docs:
             by_appt.setdefault(d["appointment_id"], []).append(d)
-        assert len(by_appt) == 2
-        for docs in by_appt.values():
-            assert len(docs) == 2
+        assert set(by_appt) == {first_appt, second_appt}
+        assert len(by_appt[first_appt]) == 2
+        assert len(by_appt[second_appt]) == 2
+
+        # First-visit docs remain on the first appointment (not replaced by visit 2).
+        first_kinds = {(d["kind"], d.get("mri_link") or "") for d in by_appt[first_appt]}
+        second_kinds = {(d["kind"], d.get("mri_link") or "") for d in by_appt[second_appt]}
+        assert ("mri_link", "https://example.com/mri/v1") in first_kinds
+        assert ("mri_link", "https://example.com/mri/v2") in second_kinds
+        assert ("mri_link", "https://example.com/mri/v2") not in first_kinds
+        assert ("mri_link", "https://example.com/mri/v1") not in second_kinds
+        first_names = {
+            d.get("original_name") for d in by_appt[first_appt] if d["kind"] != "mri_link"
+        }
+        second_names = {
+            d.get("original_name") for d in by_appt[second_appt] if d["kind"] != "mri_link"
+        }
+        assert first_names == {"a.png"}
+        assert second_names == {"b.png"}
 
     def test_rejects_more_than_three_files(self, client, patient):
         files = [("docs", (f"f{i}.png", io.BytesIO(PNG), "image/png")) for i in range(4)]

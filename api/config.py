@@ -168,8 +168,7 @@ class Settings:
         if self.ENV == "staging":
             if self.NOTIFY_PROVIDER != "file":
                 raise RuntimeError(
-                    f"NOTIFY_PROVIDER={self.NOTIFY_PROVIDER!r} is not allowed in staging "
-                    "(use file)"
+                    f"NOTIFY_PROVIDER={self.NOTIFY_PROVIDER!r} is not allowed in staging (use file)"
                 )
             if self.SMS_PROVIDER != "file":
                 raise RuntimeError(
