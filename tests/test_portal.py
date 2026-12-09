@@ -2569,12 +2569,6 @@ class TestWelcomeBack:
 # ======================================================================
 # Clinic closure dates
 # ======================================================================
-def closure_future_day() -> str:
-    from api.jalali import now_tehran
-
-    return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
-
-
 def next_friday() -> str:
     """Next Friday in the booking horizon (never 'today', so lead-time rules stay irrelevant)."""
     from api.jalali import now_tehran
@@ -2600,6 +2594,11 @@ def next_open_weekday(*, exclude: str | None = None) -> str:
             continue
         return iso
     raise AssertionError("no open weekday left in the booking horizon")
+
+
+def closure_future_day() -> str:
+    """Future open weekday for admin close/reopen tests (skips weekly Friday closures)."""
+    return next_open_weekday()
 
 
 def test_weekly_friday_is_closed_by_default_and_owner_can_reopen(owner_client, patient):
