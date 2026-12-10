@@ -12,17 +12,17 @@ Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده
 
 ### جداسازی APP_SHA و SCRIPT_SHA (الگوی امن RC-1، مقادیر RC-3)
 
-- **کد برنامه (APP_SHA):** دقیقاً `d65e563a6d848788dfad268793d7813400c136b0`  
+- **کد برنامه (APP_SHA):** دقیقاً `96f8a8767ee2c2ba0bf0f955f2fd4e46946240ae`  
   (شامل `api/visit_docs.py`، migrationهای `0018`…`0023`، گارد خط پیامک `9981800104`، و جداسازی Staging)
 - **ابزار Deploy (SCRIPT_SHA):** commit tooling پین RC-3 که `ops/deploy_production_pin.sh` را با allowlist `0018…0023` و `EXPECTED_MIG_COUNT=23` و `REQUIRED_SHA` برابر همین APP_SHA دارد. باید **descendant** از APP_SHA باشد.
 - پین اسکریپت هر migration خارج از allowlist را fail-closed رد می‌کند؛ `0023` برای RC-3 **داخل** allowlist و STAGE الزامی است.
 
-اگر `git show d65e563a` روی VPS خطای `bad object` داد، فقط objectها را بیاورید (**بدون** checkout/reset/clean/pull روی tree زنده):
+اگر `git show 96f8a876` روی VPS خطای `bad object` داد، فقط objectها را بیاورید (**بدون** checkout/reset/clean/pull روی tree زنده):
 
 ```bash
 cd /opt/asa-physio
 git fetch origin <rc3-branch-or-main>
-git cat-file -t d65e563a6d848788dfad268793d7813400c136b0
+git cat-file -t 96f8a8767ee2c2ba0bf0f955f2fd4e46946240ae
 git cat-file -t <SCRIPT_SHA>
 ```
 
