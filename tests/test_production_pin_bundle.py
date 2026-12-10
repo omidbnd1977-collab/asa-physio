@@ -100,7 +100,7 @@ def test_app_pin_commit_exists_and_has_rc3_migrations_and_visit_docs():
 
 
 def test_script_sha_tooling_differs_from_app_tree_pin_constants(script_sha: str):
-    """External SCRIPT_SHA carries RC-3 allowlist; APP_SHA tree may still hold RC-2 pin bytes."""
+    """SCRIPT_SHA pin bytes install APP_SHA; APP tree may still carry a prior REQUIRED_SHA literal."""
     app_script = _git_bytes("show", f"{APP_SHA}:{SCRIPT_PATH}").decode()
     script_tooling = _git_bytes("show", f"{script_sha}:{SCRIPT_PATH}").decode()
     assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in script_tooling
@@ -109,11 +109,13 @@ def test_script_sha_tooling_differs_from_app_tree_pin_constants(script_sha: str)
     assert "wait-live-health" in script_tooling
     assert '--expected-migrations "$EXPECTED_MIG_COUNT"' in script_tooling
     assert "api/visit_docs.py" in script_tooling
-    # APP pin commit predates this RC-3 tooling update (still RC-2 allowlist in-tree).
+    assert "assert-appointment-documents" in script_tooling
+    # Application commit is an ancestor of the pin bump: its in-tree deploy script
+    # still names the previous REQUIRED_SHA until the SCRIPT_SHA pin commit updates it.
     if script_sha != APP_SHA:
-        assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"' in app_script
-        assert "EXPECTED_MIG_COUNT=22" in app_script
-        assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' not in app_script
+        assert f'REQUIRED_SHA="{APP_SHA}"' not in app_script
+        assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in app_script
+        assert "EXPECTED_MIG_COUNT=23" in app_script
 
 
 def test_extract_bundle_bytes_match_script_sha(tmp_path: Path, script_sha: str):
