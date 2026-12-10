@@ -146,8 +146,17 @@ def validate_slot(slot_date: str, slot_time: str) -> dt.datetime:
 
 
 def is_closed_day(slot_date: str) -> bool:
-    """Return whether staff have explicitly closed the clinic for this date."""
+    """Return whether the clinic is closed on this Gregorian ISO date.
+
+    Includes weekly Fridays (``تعطیلی هفتگی``) unless an audit reopen event
+    exists for that day, plus any staff ``clinic.day_closed`` closures.
+    """
     return slot_date in closed_days_map()
+
+
+def closed_reason(slot_date: str) -> str:
+    """Reason string for a closed day, or empty when the day is open."""
+    return closed_days_map().get(slot_date, "")
 
 
 def taken_map(slot_date: str) -> dict[str, int]:

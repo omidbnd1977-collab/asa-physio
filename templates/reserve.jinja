@@ -18,7 +18,7 @@
     {% for d in strip %}
     <button class="day{% if d.date_val == selected %} sel{% endif %}{% if not d.free %} off{% endif %}"
             data-date="{{ d.date_val }}" role="tab" aria-selected="{{ 'true' if d.date_val == selected else 'false' }}">
-      <span class="dw{% if d.weekday == 5 %} friday{% endif %}">{{ d.weekday_short }}</span>
+      <span class="dw{% if d.weekday == 6 or d.closed %} friday{% endif %}">{{ d.weekday_short }}</span>
       <span class="dn">{{ fa(d.jd) }}</span>
       <span class="dm">{{ d.month_name }}</span>
       <span class="df">{{ "پر" if not d.free else fa(d.free) + " جا" }}</span>

@@ -175,6 +175,62 @@ def now_tehran() -> dt.datetime:
 
 
 # --------------------------------------------------------------------------
+# Compatibility aliases for the legacy Flask booking modules (api/app.py,
+# api/appointments.py). Live Production serves FastAPI; these helpers keep the
+# old imports resolvable and share one calendar conversion with g2j/j2g.
+# --------------------------------------------------------------------------
+_PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+# Python weekday Monday=0..Sunday=6 → Jalali week Saturday-first index.
+_WEEKDAYS_SHORT_FA = ["ش", "ی", "د", "س", "چ", "پ", "ج"]
+
+
+def to_persian_digits(value: object) -> str:
+    out = str(value)
+    return "".join(_PERSIAN_DIGITS[int(c)] if c.isdigit() else c for c in out)
+
+
+def to_jalali(d: dt.date) -> tuple[int, int, int]:
+    return g2j(d.year, d.month, d.day)
+
+
+def from_jalali(jy: int, jm: int, jd: int) -> dt.date:
+    gy, gm, gd = j2g(jy, jm, jd)
+    return dt.date(gy, gm, gd)
+
+
+def date_range(start: dt.date, days: int) -> list[dt.date]:
+    return [start + dt.timedelta(days=i) for i in range(days)]
+
+
+def j_days_between(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
+    """Day difference between two Jalali (jy, jm, jd) tuples."""
+    return (from_jalali(*b) - from_jalali(*a)).days
+
+
+def jalali_of(d: dt.date) -> dict[str, object]:
+    """Legacy display dict used by Flask templates (iso is Jalali YYYY-MM-DD)."""
+    jy, jm, jd = to_jalali(d)
+    jw = (d.weekday() + 2) % 7
+    return {
+        "jy": jy,
+        "jm": jm,
+        "jd": jd,
+        "weekday": jw,
+        "weekday_name": WEEKDAYS_FA[jw],
+        "weekday_short": _WEEKDAYS_SHORT_FA[jw],
+        "month_name": MONTHS_FA[jm - 1],
+        "iso": f"{jy:04d}-{jm:02d}-{jd:02d}",
+        "slash": to_persian_digits(f"{jy:04d}/{jm:02d}/{jd:02d}"),
+        "long": (
+            f"{WEEKDAYS_FA[jw]} {to_persian_digits(jd)} "
+            f"{MONTHS_FA[jm - 1]} {to_persian_digits(jy)}"
+        ),
+        "medium": f"{to_persian_digits(jd)} {MONTHS_FA[jm - 1]}",
+        "gregorian": d.isoformat(),
+    }
+
+
+# --------------------------------------------------------------------------
 # Iranian national id
 # --------------------------------------------------------------------------
 def normalize_national_id(value: str) -> str:

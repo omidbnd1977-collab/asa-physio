@@ -387,16 +387,29 @@ def _valid_jdate(value: str) -> bool:
 
 
 def _strip(conn, today_iso: str) -> list[dict]:
+    """۳۰-day strip; weekly Fridays / staff closures come from scheduling."""
+    from . import scheduling
+
     out = []
     per_day = settings.CABINS * settings.CABIN_CAPACITY
     for day in date_range(settings.now().date(), settings.STRIP_DAYS):
         j = jalali_of(day)
+        closed = scheduling.is_closed_day(day.isoformat())
+        reason = scheduling.closed_reason(day.isoformat()) if closed else ""
         taken = conn.execute(
             "SELECT COUNT(*) c FROM appointments WHERE slot_date = ?"
             " AND status IN ('booked','coming')", (j["iso"],)).fetchone()["c"]
         total = per_day * len(settings.slot_times())
-        out.append({**j, "date_val": j["iso"], "free": max(total - int(taken), 0),
-                    "total": total, "is_today": j["iso"] == today_iso})
+        free = 0 if closed else max(total - int(taken), 0)
+        out.append({
+            **j,
+            "date_val": j["iso"],
+            "free": free,
+            "total": total,
+            "is_today": j["iso"] == today_iso,
+            "closed": closed,
+            "closed_reason": reason,
+        })
     return out
 
 

@@ -45,6 +45,11 @@ def tomorrow() -> str:
     return next_open_weekday()
 
 
+def day_after_tomorrow() -> str:
+    """Second distinct open weekday ahead (never a weekly Friday)."""
+    return next_open_weekday(exclude=tomorrow())
+
+
 def reg_form(**kw) -> dict:
     from api import legal_consent
 
@@ -2777,3 +2782,67 @@ def test_closed_day_controls_require_staff_authentication(client):
         json={"date": date},
     )
     assert response.status_code == 401
+
+
+def test_tomorrow_helpers_skip_weekly_friday():
+    first = tomorrow()
+    second = day_after_tomorrow()
+    d1 = dt.date.fromisoformat(first)
+    d2 = dt.date.fromisoformat(second)
+    assert d1.weekday() != 4
+    assert d2.weekday() != 4
+    assert first != second
+    assert d2 > d1
+
+
+def test_legacy_appointments_rejects_weekly_friday_via_scheduling(client):
+    """Flask-era appointments closed-day helpers delegate to scheduling."""
+    from api import appointments
+    from api.jalali import jalali_of
+
+    friday = dt.date.fromisoformat(next_friday())
+    jdate = jalali_of(friday)["iso"]
+    assert isinstance(jdate, str)
+    assert appointments.is_clinic_closed_jdate(jdate) is True
+    assert appointments.clinic_closed_reason_jdate(jdate) == "تعطیلی هفتگی"
+
+    with pytest.raises(appointments.BookingError) as exc:
+        appointments.ensure_open_jdate(jdate)
+    assert exc.value.code == "day_closed"
+    assert "تعطیل" in exc.value.message
+
+
+def test_legacy_appointments_allows_reopened_friday(owner_client):
+    from api import appointments
+    from api.jalali import jalali_of
+
+    friday_iso = next_friday()
+    reopened = owner_client.delete(f"/api/admin/closed-days/{friday_iso}")
+    assert reopened.status_code == 200, reopened.text
+
+    jdate = jalali_of(dt.date.fromisoformat(friday_iso))["iso"]
+    assert isinstance(jdate, str)
+    assert appointments.is_clinic_closed_jdate(jdate) is False
+    appointments.ensure_open_jdate(jdate)  # must not raise
+
+
+def test_public_free_consultation_cta_links():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "public"
+    pages = (
+        "about.html",
+        "contact.html",
+        "faq.html",
+        "gallery.html",
+        "index.html",
+        "services.html",
+        "treatments.html",
+    )
+    for name in pages:
+        html = (root / name).read_text(encoding="utf-8")
+        assert "درخواست مشاوره رایگان" in html, name
+        if name == "contact.html":
+            assert 'href="#consultForm"' in html
+        else:
+            assert "contact.html#consultForm" in html

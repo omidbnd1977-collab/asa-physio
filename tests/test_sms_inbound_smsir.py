@@ -23,17 +23,23 @@ PNG = (
 
 
 def tomorrow() -> str:
-    from tests.test_portal import next_open_weekday
+    """Next open weekday (never weekly Friday closures)."""
+    from tests.test_portal import tomorrow as portal_tomorrow
 
-    return next_open_weekday()
+    return portal_tomorrow()
+
+
+def day_after_tomorrow() -> str:
+    """Second open weekday after today (never weekly Friday closures)."""
+    from tests.test_portal import day_after_tomorrow as portal_day_after
+
+    return portal_day_after()
 
 
 def _two_open_weekdays() -> tuple[str, str]:
     """Two distinct open weekdays (never weekly Friday closures)."""
-    from tests.test_portal import next_open_weekday
-
-    first = next_open_weekday()
-    second = next_open_weekday(exclude=first)
+    first = tomorrow()
+    second = day_after_tomorrow()
     assert first != second
     return first, second
 

@@ -71,6 +71,35 @@ def is_valid_slot_time(hhmm: str) -> bool:
     return hhmm in settings.slot_times()
 
 
+def gregorian_iso_of_jdate(jdate: str) -> str:
+    """Gregorian ``YYYY-MM-DD`` for a Jalali booking date (shared closed-day key)."""
+    return gregorian_of(jdate).isoformat()
+
+
+def is_clinic_closed_jdate(jdate: str) -> bool:
+    """Weekly Friday / staff closure via scheduling (single source of truth)."""
+    from . import scheduling
+
+    return scheduling.is_closed_day(gregorian_iso_of_jdate(jdate))
+
+
+def clinic_closed_reason_jdate(jdate: str) -> str:
+    from . import scheduling
+
+    return scheduling.closed_reason(gregorian_iso_of_jdate(jdate))
+
+
+def ensure_open_jdate(jdate: str) -> None:
+    """Refuse book/reschedule onto a closed day (incl. weekly Friday)."""
+    if is_clinic_closed_jdate(jdate):
+        reason = clinic_closed_reason_jdate(jdate) or "تعطیل"
+        raise BookingError(
+            409,
+            "day_closed",
+            f"کلینیک در این روز تعطیل است ({reason}) و امکان ثبت نوبت وجود ندارد.",
+        )
+
+
 def jdate_shift(jdate: str, days: int) -> str:
     return jdate_str(gregorian_of(jdate) + timedelta(days=days))
 
@@ -104,18 +133,25 @@ def slot_grid(conn: sqlite3.Connection, jdate: str) -> dict:
     for row in rows:
         taken.setdefault(row["slot_time"], set()).add(int(row["cabin"]))
     per_day = settings.CABINS * settings.CABIN_CAPACITY
+    day_closed = is_clinic_closed_jdate(jdate)
+    closed_reason = clinic_closed_reason_jdate(jdate) if day_closed else ""
     out = []
     for hhmm in times:
         used = len(taken.get(hhmm, ()))
-        free = max(per_day - used, 0)
+        free = 0 if day_closed else max(per_day - used, 0)
         past = is_past_slot(jdate, hhmm)
-        label = "past" if past else ("full" if free == 0 else None)
+        if day_closed:
+            label = "closed"
+            disabled = True
+        else:
+            label = "past" if past else ("full" if free == 0 else None)
+            disabled = bool(past or free == 0)
         out.append({
             "time": hhmm,
             "time_fa": to_persian_digits(hhmm),
             "free": free,
-            "few": (not past) and 0 < free <= settings.FEW_LEFT_THRESHOLD,
-            "disabled": bool(past or free == 0),
+            "few": (not day_closed) and (not past) and 0 < free <= settings.FEW_LEFT_THRESHOLD,
+            "disabled": disabled,
             "reason": label or ("few" if 0 < free <= settings.FEW_LEFT_THRESHOLD else None),
             "capacity": per_day,
         })
@@ -124,7 +160,9 @@ def slot_grid(conn: sqlite3.Connection, jdate: str) -> dict:
         "day": jalali_of(gregorian_of(jdate)),
         "capacity_per_day": per_day * len(times),
         "slots": out,
-        "open": any(not s["disabled"] for s in out),
+        "open": (not day_closed) and any(not s["disabled"] for s in out),
+        "closed": day_closed,
+        "closed_reason": closed_reason,
     }
 
 
@@ -181,6 +219,7 @@ def book(conn: sqlite3.Connection, *, patient: sqlite3.Row, jdate: str, hhmm: st
         raise BookingError(400, "bad_time", "ساعت انتخابی در بازه‌ی کاری مطب نیست.")
     if gregorian_of(jdate) < settings.now().date():
         raise BookingError(400, "past_date", "این روز گذشته است.")
+    ensure_open_jdate(jdate)
     if is_past_slot(jdate, hhmm):
         raise BookingError(409, "slot_past", "این ساعت گذشته است؛ یک خانه‌ی بعدی بردارید.")
 
@@ -278,6 +317,7 @@ def reschedule(conn: sqlite3.Connection, appointment_id: int, jdate: str, hhmm: 
     """اگر ساعت جدید پر باشد، نوبت قبلی **دست‌نخورده** برمی‌گردد (تستِ مربوطه)."""
     if not is_valid_slot_time(hhmm):
         raise BookingError(400, "bad_time", "ساعت در بازه‌ی کاری نیست.")
+    ensure_open_jdate(jdate)
     with dbm.tx(immediate=True):
         appt = conn.execute("SELECT * FROM appointments WHERE id = ?",
                              (appointment_id,)).fetchone()
