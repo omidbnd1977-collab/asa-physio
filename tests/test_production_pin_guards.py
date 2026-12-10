@@ -12,6 +12,7 @@ import pytest
 
 from ops.production_pin_guards import (
     ALLOWED_LIVE_NOTIFY_PROVIDERS,
+    EXPECTED_LIVE_SMS_SENDER,
     LIVE_POLICY_PRINT_KEYS,
     PIN_MIGRATE_SAFE_ENV,
     REQUIRED_LIVE_SERVICE,
@@ -40,6 +41,8 @@ def test_live_policy_constants_match_documented_production():
         "SMS_PROVIDER": "smsir",
         "REMINDER_BACKGROUND": "1",
     }
+    assert EXPECTED_LIVE_SMS_SENDER == "9981800104"
+    assert "SMS_SENDER" in LIVE_POLICY_PRINT_KEYS
     assert frozenset({"webhook", "smsir"}) == ALLOWED_LIVE_NOTIFY_PROVIDERS
     assert PIN_MIGRATE_SAFE_ENV == {
         "NOTIFY_PROVIDER": "webhook",
@@ -57,7 +60,8 @@ def test_envfile_smsir_wins_for_live_service(tmp_path: Path):
     """Intended live: smsir + REMINDER_BACKGROUND=1; NOTIFY may be webhook (historical sink)."""
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
-        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=1\nSECRET=do-not-print\n",
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=1\n"
+        f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\nSECRET=do-not-print\n",
         encoding="utf-8",
     )
     unit = tmp_path / "asa-physio.service"
@@ -77,6 +81,7 @@ def test_envfile_smsir_wins_for_live_service(tmp_path: Path):
         "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "webhook",
         "REMINDER_BACKGROUND": "1",
+        "SMS_SENDER": EXPECTED_LIVE_SMS_SENDER,
     }
     assert env.get("SECRET") == "do-not-print"
     # Deprecated alias still points at live-service policy.
@@ -87,7 +92,8 @@ def test_live_accepts_smsir_notify_provider(tmp_path: Path):
     """Go-live clinic alerts: NOTIFY_PROVIDER=smsir is production-legal on the live unit."""
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
-        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n",
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n"
+        f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\n",
         encoding="utf-8",
     )
     unit = tmp_path / "asa-physio.service"
@@ -96,6 +102,7 @@ def test_live_accepts_smsir_notify_provider(tmp_path: Path):
     assert proven["NOTIFY_PROVIDER"] == "smsir"
     assert proven["SMS_PROVIDER"] == "smsir"
     assert proven["REMINDER_BACKGROUND"] == "1"
+    assert proven["SMS_SENDER"] == EXPECTED_LIVE_SMS_SENDER
 
 
 def test_unit_environment_overrides_envfile_for_live(tmp_path: Path):
@@ -113,6 +120,7 @@ def test_unit_environment_overrides_envfile_for_live(tmp_path: Path):
                 "Environment=SMS_PROVIDER=smsir",
                 "Environment=NOTIFY_PROVIDER=smsir",
                 "Environment=REMINDER_BACKGROUND=1",
+                f"Environment=SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}",
             ]
         )
         + "\n",
@@ -123,6 +131,7 @@ def test_unit_environment_overrides_envfile_for_live(tmp_path: Path):
         "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "smsir",
         "REMINDER_BACKGROUND": "1",
+        "SMS_SENDER": EXPECTED_LIVE_SMS_SENDER,
     }
 
 
@@ -146,7 +155,8 @@ def test_assert_live_rejects_file_and_telegram_notify(tmp_path: Path):
     for bad in ("file", "telegram"):
         env_file = tmp_path / f"runtime-{bad}.env"
         env_file.write_text(
-            f"SMS_PROVIDER=smsir\nNOTIFY_PROVIDER={bad}\nREMINDER_BACKGROUND=1\n",
+            f"SMS_PROVIDER=smsir\nNOTIFY_PROVIDER={bad}\nREMINDER_BACKGROUND=1\n"
+            f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\n",
             encoding="utf-8",
         )
         unit = tmp_path / f"asa-{bad}.service"
@@ -172,12 +182,14 @@ def test_drop_in_can_restore_live_policy(tmp_path: Path):
     drop = tmp_path / "override.conf"
     drop.write_text(
         "[Service]\nEnvironment=SMS_PROVIDER=smsir\n"
-        "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=1\n",
+        "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=1\n"
+        f"Environment=SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\n",
         encoding="utf-8",
     )
     env = resolve_effective_env([base, drop])
     proven = assert_live_service_settings(env)
     assert proven["SMS_PROVIDER"] == "smsir"
+    assert proven["SMS_SENDER"] == EXPECTED_LIVE_SMS_SENDER
     assert proven["REMINDER_BACKGROUND"] == "1"
     assert proven["NOTIFY_PROVIDER"] == "webhook"
 
@@ -201,6 +213,7 @@ def test_read_text_readonly_uses_elevated_access_without_chmod(tmp_path: Path):
         "SMS_PROVIDER=smsir\n"
         "NOTIFY_PROVIDER=webhook\n"
         "REMINDER_BACKGROUND=1\n"
+        f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\n"
         f"SMS_API_KEY={secret}\n"
     )
     env_file.write_text(body, encoding="utf-8")
@@ -228,7 +241,8 @@ def test_resolve_effective_env_reads_unreadable_envfile_via_elevated(tmp_path: P
     secret = "live-secret-must-stay-unread-in-logs"
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
-        f"SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\nSECRET_KEY={secret}\n",
+        "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n"
+        f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\nSECRET_KEY={secret}\n",
         encoding="utf-8",
     )
     env_file.chmod(0o000)
@@ -241,7 +255,7 @@ def test_resolve_effective_env_reads_unreadable_envfile_via_elevated(tmp_path: P
         assert path == env_file
         return (
             "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=smsir\nREMINDER_BACKGROUND=1\n"
-            f"SECRET_KEY={secret}\n"
+            f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\nSECRET_KEY={secret}\n"
         )
 
     env = resolve_effective_env([unit], elevated_reader=elev)
@@ -250,6 +264,7 @@ def test_resolve_effective_env_reads_unreadable_envfile_via_elevated(tmp_path: P
         "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "smsir",
         "REMINDER_BACKGROUND": "1",
+        "SMS_SENDER": EXPECTED_LIVE_SMS_SENDER,
     }
     assert env["SECRET_KEY"] == secret
     assert stat.S_IMODE(env_file.stat().st_mode) == mode_before
@@ -262,6 +277,7 @@ def test_assert_sms_cli_prints_only_policy_keys_never_secrets(tmp_path: Path):
     env_file = tmp_path / "runtime.env"
     env_file.write_text(
         "SMS_PROVIDER=smsir\nNOTIFY_PROVIDER=webhook\nREMINDER_BACKGROUND=1\n"
+        f"SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}\n"
         f"SMS_API_KEY={secret}\nADMIN_NOTIFICATION_PHONE={phone}\n",
         encoding="utf-8",
     )
@@ -280,12 +296,35 @@ def test_assert_sms_cli_prints_only_policy_keys_never_secrets(tmp_path: Path):
     out = proc.stdout
     for key in LIVE_POLICY_PRINT_KEYS:
         assert f"proven_live_{key}=" in out
+    assert f"proven_live_SMS_SENDER={EXPECTED_LIVE_SMS_SENDER}" in out
     assert secret not in out
     assert phone not in out
     assert "SMS_API_KEY" not in out
     assert "ADMIN_NOTIFICATION_PHONE" not in out
     assert secret not in proc.stderr
     assert phone not in proc.stderr
+
+
+def test_assert_live_rejects_wrong_or_missing_sms_sender(tmp_path: Path):
+    """Previous service lines must not remain active; missing SMS_SENDER fails closed."""
+    unit_missing = tmp_path / "asa-missing.service"
+    unit_missing.write_text(
+        "[Service]\nEnvironment=SMS_PROVIDER=smsir\n"
+        "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="SMS_SENDER"):
+        assert_live_service_settings(resolve_effective_env([unit_missing]))
+
+    unit_old = tmp_path / "asa-old-line.service"
+    unit_old.write_text(
+        "[Service]\nEnvironment=SMS_PROVIDER=smsir\n"
+        "Environment=NOTIFY_PROVIDER=webhook\nEnvironment=REMINDER_BACKGROUND=1\n"
+        "Environment=SMS_SENDER=30004505000017\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="service line"):
+        assert_live_service_settings(resolve_effective_env([unit_old]))
 
 
 def test_deploy_script_live_proof_is_readonly_no_chmod_chown_or_unit_edit():

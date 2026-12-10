@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 
 import pytest
@@ -24,15 +23,17 @@ PNG = (
 
 
 def tomorrow() -> str:
-    from api.jalali import now_tehran
+    """Next open weekday (never weekly Friday closures)."""
+    from tests.test_portal import next_open_weekday
 
-    return (now_tehran().date() + dt.timedelta(days=1)).isoformat()
+    return next_open_weekday()
 
 
 def day_after_tomorrow() -> str:
-    from api.jalali import now_tehran
+    """Second open weekday after today (never weekly Friday closures)."""
+    from tests.test_portal import next_open_weekday
 
-    return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
+    return next_open_weekday(exclude=tomorrow())
 
 
 @pytest.fixture()
@@ -307,7 +308,7 @@ class TestSmsIrDivertEndpoint:
             _divert_url(),
             params={
                 "from": "9121112233",
-                "to": "3000",
+                "to": "9981800104",
                 "text": "1",
                 "date": "1403/01/01 12:00:00",
             },

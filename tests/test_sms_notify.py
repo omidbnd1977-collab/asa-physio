@@ -61,7 +61,7 @@ class TestNormalizeMobile:
 class TestSmsIrProvider:
     def test_bulk_payload_matches_official_api(self, monkeypatch):
         monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
-        monkeypatch.setattr(settings, "SMS_SENDER", "30004505000017")
+        monkeypatch.setattr(settings, "SMS_SENDER", "9981800104")
         monkeypatch.setattr(settings, "ADMIN_NOTIFICATION_PHONE", "09121111111")
         captured: dict = {}
 
@@ -78,7 +78,7 @@ class TestSmsIrProvider:
         assert captured["url"] == "https://api.sms.ir/v1/send/bulk"
         assert captured["headers"]["X-API-KEY"] == "panel-key"
         assert captured["headers"]["Accept"] == "application/json"
-        assert captured["json"]["lineNumber"] == 30004505000017
+        assert captured["json"]["lineNumber"] == 9981800104
         assert captured["json"]["messageText"] == "سلام آزمون"
         assert captured["json"]["mobiles"] == ["09121111111"]
 
@@ -843,7 +843,7 @@ class TestSmsIrVerifyTemplates:
     def _patient_and_appt(self, *, phone: str = "09121110001", sms_service_consent: int = 1):
         from api import scheduling
         from api.jalali import to_jalali_str
-        from tests.test_portal import nid, tomorrow
+        from tests.test_portal import next_open_weekday, nid
 
         pid = repo.insert(
             SYSTEM,
@@ -858,7 +858,7 @@ class TestSmsIrVerifyTemplates:
                 "sms_service_consent": sms_service_consent,
             },
         )
-        appt = scheduling.allocate(pid, tomorrow(), "16:00")
+        appt = scheduling.allocate(pid, next_open_weekday(), "16:00")
         return pid, appt, to_jalali_str(appt["slot_date"])
 
     def test_verify_param_rejects_overlong_values(self):
@@ -872,7 +872,7 @@ class TestSmsIrVerifyTemplates:
         monkeypatch.setattr(settings, "SMS_IR_ALLOWED_KINDS", "admin_appointment")
         monkeypatch.setattr(settings, "ADMIN_NOTIFICATION_PHONE", "09129998877")
         monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")
-        monkeypatch.setattr(settings, "SMS_SENDER", "30004505000017")
+        monkeypatch.setattr(settings, "SMS_SENDER", "9981800104")
         out = tmp_path / "sms-out.txt"
         monkeypatch.setattr(settings, "SMS_FILE", out)
         captured: list[dict] = []
