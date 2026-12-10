@@ -20,10 +20,29 @@ NID_B = nid(123456789)
 NID_C = nid(987654321)
 
 
-def tomorrow() -> str:
+def next_open_weekday(*, exclude: str | None = None) -> str:
+    """First non-Friday day ahead that can hold a seed appointment for move tests."""
     from api.jalali import now_tehran
 
-    return (now_tehran().date() + dt.timedelta(days=1)).isoformat()
+    today = now_tehran().date()
+    for i in range(1, 30):
+        day = today + dt.timedelta(days=i)
+        iso = day.isoformat()
+        if day.weekday() == 4:
+            continue
+        if exclude is not None and iso == exclude:
+            continue
+        return iso
+    raise AssertionError("no open weekday left in the booking horizon")
+
+
+def tomorrow() -> str:
+    """Next bookable open weekday (skips weekly Friday closures).
+
+    Historically calendar ``today+1``; that lands on the clinic's weekly Friday
+    closure one day per week and fails large parts of the suite on VPS/CI.
+    """
+    return next_open_weekday()
 
 
 def reg_form(**kw) -> dict:
@@ -2578,22 +2597,6 @@ def next_friday() -> str:
     if days_ahead == 0:
         days_ahead = 7
     return (today + dt.timedelta(days=days_ahead)).isoformat()
-
-
-def next_open_weekday(*, exclude: str | None = None) -> str:
-    """First non-Friday day ahead that can hold a seed appointment for move tests."""
-    from api.jalali import now_tehran
-
-    today = now_tehran().date()
-    for i in range(1, 30):
-        day = today + dt.timedelta(days=i)
-        iso = day.isoformat()
-        if day.weekday() == 4:
-            continue
-        if exclude is not None and iso == exclude:
-            continue
-        return iso
-    raise AssertionError("no open weekday left in the booking horizon")
 
 
 def closure_future_day() -> str:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 
 import pytest
@@ -24,9 +23,9 @@ PNG = (
 
 
 def tomorrow() -> str:
-    from api.jalali import now_tehran
+    from tests.test_portal import next_open_weekday
 
-    return (now_tehran().date() + dt.timedelta(days=1)).isoformat()
+    return next_open_weekday()
 
 
 def _two_open_weekdays() -> tuple[str, str]:
