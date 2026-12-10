@@ -515,6 +515,12 @@ def test_deploy_refuses_root_uvicorn_without_unit_or_staging_user(tmp_path: Path
 
 
 def test_deploy_root_fallback_uses_sudo_u_staging_user(tmp_path: Path):
+    """Root + asa-staging → ownership ensure then sudo -u serve (no systemd).
+
+    The harness pretends to be root via ``path_id_u`` but is not CAP_CHOWN-capable.
+    Intercept ``ensure-staging-ownership`` so this path test never needs real chown;
+    ownership fail-closed / real chown are covered by dedicated helper tests.
+    """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "actions.log"
@@ -533,6 +539,23 @@ def test_deploy_root_fallback_uses_sudo_u_staging_user(tmp_path: Path):
     )
     systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
 
+    # Record ownership ensure; do not exec real chown (no CAP_CHOWN in pytest).
+    python3 = bin_dir / "python3"
+    python3.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            if [[ "$*" == *ensure-staging-ownership* ]]; then
+              echo "ownership_ensure:$*" >>{log!s}
+              exit 0
+            fi
+            exec {PYTHON!s} "$@"
+            """
+        ),
+        encoding="utf-8",
+    )
+    python3.chmod(python3.stat().st_mode | stat.S_IXUSR)
+
     sudo = bin_dir / "sudo"
     sudo.write_text(
         textwrap.dedent(
@@ -545,6 +568,7 @@ def test_deploy_root_fallback_uses_sudo_u_staging_user(tmp_path: Path):
               if [[ "$1" == "--" ]]; then shift; fi
               exec "$@"
             fi
+            # sudo -n python3 … ownership path (non-root hosts): still stubbed via PATH.
             exec "$@"
             """
         ),
@@ -606,6 +630,8 @@ def test_deploy_root_fallback_uses_sudo_u_staging_user(tmp_path: Path):
     )
     combined = proc.stdout + proc.stderr + log.read_text(encoding="utf-8")
     assert proc.returncode == 0, combined
+    assert "ownership_ensure:" in combined
+    assert "ensure-staging-ownership" in combined
     assert "restart_mode=serve-user" in combined
     assert "serve_user:restart staging" in combined
     assert "systemctl:restart asa-physio-staging" not in combined
@@ -660,6 +686,84 @@ def test_ownership_targets_include_git(tmp_path: Path, monkeypatch: pytest.Monke
     changed = si.ensure_staging_ownership(tmp_path, user="asa-staging", dry_run=True)
     assert any(p.endswith("/.git") or p.endswith(".git") for p in changed)
     assert any("data" in p for p in changed)
+
+
+def test_ownership_permission_error_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Without CAP_CHOWN, ownership must abort — never silently skip isolation."""
+    from ops import staging_isolation as si
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(
+        si.pwd,
+        "getpwnam",
+        lambda _name: type("P", (), {"pw_uid": 4242, "pw_gid": 4242})(),
+    )
+
+    def _boom(path, uid, gid):  # noqa: ANN001
+        raise PermissionError(1, "Operation not permitted", str(path))
+
+    monkeypatch.setattr(si.os, "chown", _boom)
+    with pytest.raises(SystemExit, match="not permitted|ownership change"):
+        si.ensure_staging_ownership(tmp_path, user="asa-staging", dry_run=False)
+
+
+def test_ownership_chown_called_for_staging_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Non-dry-run path must chown data/.git (and never production) with target ids."""
+    from ops import staging_isolation as si
+
+    data = tmp_path / "data"
+    data.mkdir()
+    nested = data / "uploads"
+    nested.mkdir()
+    marker = nested / "x.txt"
+    marker.write_text("x", encoding="utf-8")
+    git = tmp_path / ".git"
+    git.mkdir()
+
+    monkeypatch.setattr(
+        si.pwd,
+        "getpwnam",
+        lambda _name: type("P", (), {"pw_uid": 4242, "pw_gid": 4243})(),
+    )
+    seen: list[tuple[str, int, int]] = []
+
+    def _record(path, uid, gid):  # noqa: ANN001
+        seen.append((str(path), int(uid), int(gid)))
+
+    monkeypatch.setattr(si.os, "chown", _record)
+    changed = si.ensure_staging_ownership(tmp_path, user="asa-staging", dry_run=False)
+    assert changed
+    assert all(uid == 4242 and gid == 4243 for _, uid, gid in seen)
+    paths = {p for p, _, _ in seen}
+    assert str(data) in paths
+    assert str(git) in paths
+    assert str(nested) in paths
+    assert str(marker) in paths
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="real os.chown requires root")
+def test_ownership_real_chown_integration_when_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Explicit root-only integration: actually chown a temp staging tree."""
+    from ops import staging_isolation as si
+
+    data = tmp_path / "data"
+    data.mkdir()
+    target_uid = 65534  # typically nobody; root may assign any uid
+    target_gid = 65534
+    monkeypatch.setattr(
+        si.pwd,
+        "getpwnam",
+        lambda _name: type("P", (), {"pw_uid": target_uid, "pw_gid": target_gid})(),
+    )
+    si.ensure_staging_ownership(tmp_path, user="asa-staging", dry_run=False)
+    st = data.stat()
+    assert st.st_uid == target_uid
+    assert st.st_gid == target_gid
 
 
 def test_ci_staging_job_targets_asa_staging_only():

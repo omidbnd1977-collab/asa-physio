@@ -178,13 +178,10 @@ def assert_staging_notify_safe(env: dict[str, str]) -> None:
         )
     if sms and sms != "file":
         raise SystemExit(
-            f"refusing staging sms: SMS_PROVIDER={sms!r} "
-            "(use file to avoid real SMS traffic)"
+            f"refusing staging sms: SMS_PROVIDER={sms!r} (use file to avoid real SMS traffic)"
         )
     if allow:
-        raise SystemExit(
-            "refusing staging sms: SMS_IR_ALLOWED_KINDS must be empty on staging"
-        )
+        raise SystemExit("refusing staging sms: SMS_IR_ALLOWED_KINDS must be empty on staging")
     if api_key or sender:
         raise SystemExit(
             "refusing staging sms: SMS_API_KEY and SMS_SENDER must be empty on staging"
@@ -287,12 +284,22 @@ def ensure_staging_ownership(
         if dry_run:
             changed.append(str(path))
             return
-        os.chown(path, uid, gid)
-        changed.append(str(path))
-        if path.is_dir():
-            for dirpath, dirnames, filenames in os.walk(path):
-                for name in dirnames + filenames:
-                    os.chown(Path(dirpath) / name, uid, gid)
+        try:
+            os.chown(path, uid, gid)
+            changed.append(str(path))
+            if path.is_dir():
+                for dirpath, dirnames, filenames in os.walk(path):
+                    for name in dirnames + filenames:
+                        os.chown(Path(dirpath) / name, uid, gid)
+        except PermissionError as exc:
+            # Fail closed: never continue a staging deploy with unverified ownership.
+            # Unit tests cover this without CAP_CHOWN; real chown still requires root.
+            raise SystemExit(
+                "refusing staging ownership change: "
+                f"chown {path} -> {user} (uid={uid} gid={gid}) not permitted "
+                f"({exc}). Run as root or via passwordless sudo; "
+                "do not weaken isolation by skipping chown."
+            ) from exc
 
     for path in targets:
         if is_under(path, PRODUCTION_ROOT) or path == PRODUCTION_ROOT:
