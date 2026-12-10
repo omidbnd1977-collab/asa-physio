@@ -62,7 +62,7 @@ def test_deploy_script_rollbacks_on_post_install_failures():
     ):
         assert needle in text
     assert "assert-appointment-documents" in text
-    assert "--migration \"$MIG_0023\"" in text
+    assert '--migration "$MIG_0023"' in text
     assert "wait-live-health" in text
     assert "DB not restored" in text
     assert "SAFE_ROLLBACK_TARGET" in text
@@ -199,9 +199,7 @@ def test_assert_appointment_documents_missing_column(tmp_path: Path):
     db = tmp_path / "partial.sqlite"
     conn = sqlite3.connect(str(db))
     try:
-        conn.execute(
-            f"CREATE TABLE {APPOINTMENT_DOCUMENTS_TABLE} ({', '.join(col_defs)})"
-        )
+        conn.execute(f"CREATE TABLE {APPOINTMENT_DOCUMENTS_TABLE} ({', '.join(col_defs)})")
         conn.commit()
     finally:
         conn.close()

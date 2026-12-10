@@ -222,8 +222,7 @@ def jalali_of(d: dt.date) -> dict[str, object]:
         "iso": f"{jy:04d}-{jm:02d}-{jd:02d}",
         "slash": to_persian_digits(f"{jy:04d}/{jm:02d}/{jd:02d}"),
         "long": (
-            f"{WEEKDAYS_FA[jw]} {to_persian_digits(jd)} "
-            f"{MONTHS_FA[jm - 1]} {to_persian_digits(jy)}"
+            f"{WEEKDAYS_FA[jw]} {to_persian_digits(jd)} {MONTHS_FA[jm - 1]} {to_persian_digits(jy)}"
         ),
         "medium": f"{to_persian_digits(jd)} {MONTHS_FA[jm - 1]}",
         "gregorian": d.isoformat(),
