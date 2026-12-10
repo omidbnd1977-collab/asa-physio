@@ -487,6 +487,16 @@ POST_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 [[ "$POST_TREATMENT_SESSIONS" == "$PRE_TREATMENT_SESSIONS" ]] \
   || rollback_after_install_failure "treatment_sessions count changed"
 
+# Fail-closed visit-documents schema check BEFORE restart. Columns come from
+# migration 0023 SQL (parsed), not a guessed list. Failure → code rollback only.
+log "assert appointment_documents matches ${MIG_0023} (sqlite_master + columns + SELECT)"
+if ! python3 "$GUARDS_PY" assert-appointment-documents \
+  --db-path "$DB_PATH" \
+  --migration "$MIG_0023"; then
+  rollback_after_install_failure \
+    "appointment_documents post-migrate check failed (table/columns/SELECT vs ${MIG_0023}; DB not restored)"
+fi
+
 log "restart via systemd (does not alter live SMS/notify/reminder unit settings)"
 if ! sudo systemctl restart "$UNIT_NAME"; then
   rollback_after_install_failure "systemctl restart $UNIT_NAME failed"

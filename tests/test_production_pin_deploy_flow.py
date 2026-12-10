@@ -11,9 +11,14 @@ from pathlib import Path
 import pytest
 
 from ops.production_pin_guards import (
+    APPOINTMENT_DOCUMENTS_MIGRATION_BASENAME,
+    APPOINTMENT_DOCUMENTS_TABLE,
+    assert_appointment_documents_ready,
     assert_live_pre_snapshot,
     assert_rollback_release_compatible,
+    expected_appointment_documents_columns,
     list_unexpected_live_files,
+    parse_create_table_column_names,
     verify_live_matches_release,
     write_live_pre_snapshot_markers,
 )
@@ -40,8 +45,9 @@ def test_deploy_script_orders_pre_snapshot_stage_tests_then_install():
     i_tests = text.index("stage checks: ruff + pytest")
     i_install = text.index("install staged release into live WorkingDirectory")
     i_migrate = text.index("migrate only ${ALLOWED_MIG_VERSIONS}")
+    i_adoc = text.index("assert-appointment-documents")
     i_restart = text.index("restart via systemd")
-    assert i_pre < i_stage < i_tests < i_install < i_migrate < i_restart
+    assert i_pre < i_stage < i_tests < i_install < i_migrate < i_adoc < i_restart
 
 
 def test_deploy_script_rollbacks_on_post_install_failures():
@@ -50,10 +56,13 @@ def test_deploy_script_rollbacks_on_post_install_failures():
         'rollback_after_install_failure "live install failed',
         'rollback_after_install_failure "live tree does not match',
         'rollback_after_install_failure "migrate failed"',
+        "appointment_documents post-migrate check failed",
         'rollback_after_install_failure "systemctl restart',
         "post-restart health checks failed",
     ):
         assert needle in text
+    assert "assert-appointment-documents" in text
+    assert "--migration \"$MIG_0023\"" in text
     assert "wait-live-health" in text
     assert "DB not restored" in text
     assert "SAFE_ROLLBACK_TARGET" in text
@@ -68,6 +77,156 @@ def test_deploy_script_rollbacks_on_post_install_failures():
     # Stage failure must not start live install.
     assert "LIVE_INSTALL_STARTED=0" in text or "LIVE_INSTALL_STARTED=0" in text
     assert "stage ruff/pytest failed — aborting before live install" in text
+
+
+def _migration_0023() -> Path:
+    path = ROOT / "migrations" / APPOINTMENT_DOCUMENTS_MIGRATION_BASENAME
+    assert path.is_file()
+    return path
+
+
+def test_parse_0023_columns_match_migration_file_not_guesswork():
+    """Column names must be derived from CREATE TABLE in migration 0023."""
+    mig = _migration_0023()
+    cols = expected_appointment_documents_columns(mig)
+    # Exact order/names from git migration body (no invented fields).
+    assert cols == (
+        "id",
+        "public_id",
+        "appointment_id",
+        "patient_id",
+        "kind",
+        "stored_name",
+        "mri_link",
+        "original_name",
+        "content_type",
+        "size_bytes",
+        "created_by",
+        "created_at",
+    )
+    # Parser must skip the trailing table-level CHECK (...).
+    sql = mig.read_text(encoding="utf-8")
+    assert "CHECK (" in sql
+    assert parse_create_table_column_names(sql, APPOINTMENT_DOCUMENTS_TABLE) == cols
+
+
+def test_assert_appointment_documents_healthy_table(tmp_path: Path):
+    import sqlite3
+
+    mig = _migration_0023()
+    db = tmp_path / "ok.sqlite"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.executescript(mig.read_text(encoding="utf-8"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    result = assert_appointment_documents_ready(db, mig)
+    assert result["table"] == APPOINTMENT_DOCUMENTS_TABLE
+    assert result["row_count"] == 0
+    assert result["columns"] == list(expected_appointment_documents_columns(mig))
+
+    cli = subprocess.run(
+        [
+            PYTHON,
+            str(GUARDS),
+            "assert-appointment-documents",
+            "--db-path",
+            str(db),
+            "--migration",
+            str(mig),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli.returncode == 0, cli.stderr
+    assert "appointment_documents_ok" in cli.stdout
+
+
+def test_assert_appointment_documents_missing_table(tmp_path: Path):
+    import sqlite3
+
+    mig = _migration_0023()
+    db = tmp_path / "missing.sqlite"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(RuntimeError, match="missing from sqlite_master"):
+        assert_appointment_documents_ready(db, mig)
+
+    cli = subprocess.run(
+        [
+            PYTHON,
+            str(GUARDS),
+            "assert-appointment-documents",
+            "--db-path",
+            str(db),
+            "--migration",
+            str(mig),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli.returncode == 1
+    assert "missing from sqlite_master" in cli.stderr
+
+
+def test_assert_appointment_documents_missing_column(tmp_path: Path):
+    import sqlite3
+
+    mig = _migration_0023()
+    expected = expected_appointment_documents_columns(mig)
+    # Build a table that omits one required column from migration 0023.
+    omit = "mri_link"
+    assert omit in expected
+    col_defs = []
+    for name in expected:
+        if name == omit:
+            continue
+        if name == "id":
+            col_defs.append("id INTEGER PRIMARY KEY AUTOINCREMENT")
+        else:
+            col_defs.append(f"{name} TEXT NOT NULL DEFAULT ''")
+    db = tmp_path / "partial.sqlite"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            f"CREATE TABLE {APPOINTMENT_DOCUMENTS_TABLE} ({', '.join(col_defs)})"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(RuntimeError, match="missing required columns"):
+        assert_appointment_documents_ready(db, mig)
+
+    cli = subprocess.run(
+        [
+            PYTHON,
+            str(GUARDS),
+            "assert-appointment-documents",
+            "--db-path",
+            str(db),
+            "--migration",
+            str(mig),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli.returncode == 1
+    assert "missing required columns" in cli.stderr
+    assert omit in cli.stderr
 
 
 def test_deploy_requires_live_schema_22_or_23_for_initial_snapshot():

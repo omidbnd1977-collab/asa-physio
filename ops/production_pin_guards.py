@@ -978,6 +978,180 @@ def assert_backup_db_counts(
         raise RuntimeError(f"backup counts mismatch: got={got} expected={expected}")
 
 
+# Post-migrate fail-closed check for RC-3 visit-documents (migration 0023).
+APPOINTMENT_DOCUMENTS_TABLE = "appointment_documents"
+APPOINTMENT_DOCUMENTS_MIGRATION_BASENAME = "0023_appointment_documents.sql"
+_CREATE_TABLE_HEAD_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\"`\[]?\w+[\"`\]]?)\s*\(",
+    re.IGNORECASE | re.DOTALL,
+)
+_TABLE_CONSTRAINT_HEAD_RE = re.compile(
+    r"^(?:CONSTRAINT\b|CHECK\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|UNIQUE\b)",
+    re.IGNORECASE,
+)
+
+
+def _unquote_ident(name: str) -> str:
+    name = name.strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"`[]":
+        return name[1:-1]
+    return name
+
+
+def parse_create_table_column_names(sql_text: str, table_name: str) -> tuple[str, ...]:
+    """Extract column names from a ``CREATE TABLE`` body (migration SQL).
+
+    Table-level ``CHECK`` / ``CONSTRAINT`` / key clauses are skipped. Nested
+    parentheses (e.g. ``DEFAULT (strftime(...))``, ``CHECK (...)``) are respected
+    when splitting column definitions.
+    """
+    wanted = table_name.strip().lower()
+    if not wanted:
+        raise ValueError("table_name must be non-empty")
+
+    search_from = 0
+    while True:
+        match = _CREATE_TABLE_HEAD_RE.search(sql_text, search_from)
+        if match is None:
+            raise ValueError(f"CREATE TABLE {table_name} not found in migration SQL")
+        found = _unquote_ident(match.group(1)).lower()
+        body_start = match.end()
+        if found != wanted:
+            search_from = body_start
+            continue
+        depth = 1
+        i = body_start
+        while i < len(sql_text) and depth > 0:
+            ch = sql_text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            raise ValueError(f"unbalanced parentheses in CREATE TABLE {table_name}")
+        body = sql_text[body_start : i - 1]
+        break
+
+    columns: list[str] = []
+    token: list[str] = []
+    depth = 0
+    for ch in body:
+        if ch == "(":
+            depth += 1
+            token.append(ch)
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            token.append(ch)
+            continue
+        if ch == "," and depth == 0:
+            part = "".join(token).strip()
+            token = []
+            if not part:
+                continue
+            if _TABLE_CONSTRAINT_HEAD_RE.match(part):
+                continue
+            first = part.split(None, 1)[0]
+            columns.append(_unquote_ident(first))
+            continue
+        token.append(ch)
+    tail = "".join(token).strip()
+    if tail and not _TABLE_CONSTRAINT_HEAD_RE.match(tail):
+        first = tail.split(None, 1)[0]
+        columns.append(_unquote_ident(first))
+
+    if not columns:
+        raise ValueError(f"no columns parsed from CREATE TABLE {table_name}")
+    return tuple(columns)
+
+
+def expected_appointment_documents_columns(migration_sql: Path | str) -> tuple[str, ...]:
+    """Column names required by migration ``0023_appointment_documents.sql``."""
+    path = Path(migration_sql)
+    if path.name != APPOINTMENT_DOCUMENTS_MIGRATION_BASENAME:
+        raise ValueError(
+            f"expected migration basename {APPOINTMENT_DOCUMENTS_MIGRATION_BASENAME}, "
+            f"got {path.name!r}"
+        )
+    text = path.read_text(encoding="utf-8")
+    return parse_create_table_column_names(text, APPOINTMENT_DOCUMENTS_TABLE)
+
+
+def assert_appointment_documents_ready(
+    db_path: Path | str,
+    migration_sql: Path | str,
+) -> dict[str, Any]:
+    """Fail-closed post-migrate check for ``appointment_documents`` (RC-3).
+
+    Requires:
+    - table present in ``sqlite_master``
+    - live columns match names parsed from migration 0023 (no guessed schema)
+    - ``SELECT`` against the table succeeds (readability)
+
+    Does not write, migrate, or restore the database.
+    """
+    import sqlite3
+
+    db = Path(db_path)
+    mig = Path(migration_sql)
+    if not db.is_file():
+        raise FileNotFoundError(f"database not found: {db}")
+    if not mig.is_file():
+        raise FileNotFoundError(f"migration SQL not found: {mig}")
+
+    expected = expected_appointment_documents_columns(mig)
+    conn = sqlite3.connect(str(db))
+    try:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (APPOINTMENT_DOCUMENTS_TABLE,),
+        ).fetchone()
+        if not row:
+            raise RuntimeError(
+                f"appointment_documents missing from sqlite_master after migrate "
+                f"(expected table from {mig.name})"
+            )
+
+        live_cols = [
+            r[1]
+            for r in conn.execute(
+                f"PRAGMA table_info({APPOINTMENT_DOCUMENTS_TABLE})"
+            ).fetchall()
+        ]
+        live_set = set(live_cols)
+        missing = [c for c in expected if c not in live_set]
+        if missing:
+            raise RuntimeError(
+                "appointment_documents missing required columns from "
+                f"{mig.name}: {missing}; live={live_cols}"
+            )
+        extra = [c for c in live_cols if c not in expected]
+        if extra:
+            raise RuntimeError(
+                "appointment_documents has unexpected columns not in "
+                f"{mig.name}: {extra}; expected={list(expected)}"
+            )
+
+        # Readability probe — must not raise; row count may be zero.
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM {APPOINTMENT_DOCUMENTS_TABLE}"
+        ).fetchone()[0]
+        if not isinstance(count, int) or count < 0:
+            raise RuntimeError(
+                f"appointment_documents SELECT COUNT(*) returned invalid value: {count!r}"
+            )
+    finally:
+        conn.close()
+
+    return {
+        "table": APPOINTMENT_DOCUMENTS_TABLE,
+        "columns": list(expected),
+        "row_count": count,
+        "migration": mig.name,
+    }
+
+
 def _cmd_assert_sms(args: argparse.Namespace) -> int:
     """CLI name kept for deploy script compatibility; validates *live* service policy."""
     paths = [Path(args.fragment)]
@@ -1063,6 +1237,21 @@ def _cmd_assert_backup_counts(args: argparse.Namespace) -> int:
         schema_migrations=args.schema_migrations,
     )
     print("backup_counts_match")
+    return 0
+
+
+def _cmd_assert_appointment_documents(args: argparse.Namespace) -> int:
+    result = assert_appointment_documents_ready(
+        Path(args.db_path),
+        Path(args.migration),
+    )
+    print(
+        "appointment_documents_ok "
+        f"table={result['table']} "
+        f"columns={len(result['columns'])} "
+        f"row_count={result['row_count']} "
+        f"migration={result['migration']}"
+    )
     return 0
 
 
@@ -1220,6 +1409,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_cnt.add_argument("--schema-migrations", type=int, required=True)
     p_cnt.set_defaults(func=_cmd_assert_backup_counts)
+
+    p_adoc = sub.add_parser(
+        "assert-appointment-documents",
+        help="Fail-closed: appointment_documents exists with columns from migration 0023",
+    )
+    p_adoc.add_argument("--db-path", required=True, help="SQLite database path")
+    p_adoc.add_argument(
+        "--migration",
+        required=True,
+        help="Path to migrations/0023_appointment_documents.sql",
+    )
+    p_adoc.set_defaults(func=_cmd_assert_appointment_documents)
 
     p_wait = sub.add_parser(
         "wait-live-health",

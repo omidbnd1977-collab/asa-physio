@@ -494,6 +494,7 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     assert "ops.backup_core verify" in text
     assert "select-backup" in text
     assert "assert-backup-counts" in text
+    assert "assert-appointment-documents" in text
     assert "asa-*.db.gz" not in text
     assert "BACKUP_KEEP=0" in text
     # Live preflight vs migrate-child overlays are documented separately.
