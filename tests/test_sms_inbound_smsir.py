@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 
 import pytest
@@ -24,15 +23,19 @@ PNG = (
 
 
 def tomorrow() -> str:
-    from api.jalali import now_tehran
+    from tests.test_portal import next_open_weekday
 
-    return (now_tehran().date() + dt.timedelta(days=1)).isoformat()
+    return next_open_weekday()
 
 
-def day_after_tomorrow() -> str:
-    from api.jalali import now_tehran
+def _two_open_weekdays() -> tuple[str, str]:
+    """Two distinct open weekdays (never weekly Friday closures)."""
+    from tests.test_portal import next_open_weekday
 
-    return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
+    first = next_open_weekday()
+    second = next_open_weekday(exclude=first)
+    assert first != second
+    return first, second
 
 
 @pytest.fixture()
@@ -162,15 +165,16 @@ class TestHandleInboundHardening:
         from api import reminders, repo
         from api.policies import SYSTEM
 
-        # Nearer slot tomorrow 16:00 — no confirm_sent
-        _book(client, slot_date=tomorrow(), slot_time="16:00")
-        # Later slot day-after — confirm was sent
-        _book(client, slot_date=day_after_tomorrow(), slot_time="16:00")
+        nearer_day, later_day = _two_open_weekdays()
+        # Nearer open weekday 16:00 — no confirm_sent
+        _book(client, slot_date=nearer_day, slot_time="16:00")
+        # Later open weekday — confirm was sent
+        _book(client, slot_date=later_day, slot_time="16:00")
         later = repo.select(
             SYSTEM,
             "appointments",
             where="slot_date = ?",
-            params=[day_after_tomorrow()],
+            params=[later_day],
             limit=1,
         )[0]
         repo.update(
@@ -185,7 +189,7 @@ class TestHandleInboundHardening:
         assert out["handled"] == "confirmed"
         assert out["appointment"] == later["public_id"]
         near = repo.select(
-            SYSTEM, "appointments", where="slot_date = ?", params=[tomorrow()], limit=1
+            SYSTEM, "appointments", where="slot_date = ?", params=[nearer_day], limit=1
         )[0]
         assert near["attendance"] in (None, "", "unknown")
         assert (

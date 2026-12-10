@@ -164,6 +164,20 @@ class Settings:
             and (not self.SMS_API_KEY or not self.SMS_SENDER)
         ):
             raise RuntimeError("SMS_API_KEY and SMS_SENDER are required when SMS_PROVIDER=smsir")
+        # Staging boot fail-closed (systemd/serve): never enable live SMS/notify.
+        if self.ENV == "staging":
+            if self.NOTIFY_PROVIDER != "file":
+                raise RuntimeError(
+                    f"NOTIFY_PROVIDER={self.NOTIFY_PROVIDER!r} is not allowed in staging (use file)"
+                )
+            if self.SMS_PROVIDER != "file":
+                raise RuntimeError(
+                    f"SMS_PROVIDER={self.SMS_PROVIDER!r} is not allowed in staging (use file)"
+                )
+            if (self.SMS_IR_ALLOWED_KINDS or "").strip():
+                raise RuntimeError("SMS_IR_ALLOWED_KINDS must be empty in staging")
+            if (self.SMS_API_KEY or "").strip() or (self.SMS_SENDER or "").strip():
+                raise RuntimeError("SMS_API_KEY and SMS_SENDER must be empty in staging")
         self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         self.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
