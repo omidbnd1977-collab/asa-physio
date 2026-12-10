@@ -18,7 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 # Application pin: visit-docs + migrations through 0023 + SMS line guard.
 # Stage overrides via GIT_SHA when present (see ``_resolved_app_sha``).
-APP_SHA = "37877ea50c62e620f3a40b43cb3c06201aa5fd89"
+APP_SHA = "55c0f0c50ee558f5609b51f8962a73258103b59b"
 RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 RC2_PREV_APP_SHA = "7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
