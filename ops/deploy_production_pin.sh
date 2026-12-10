@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pinned Production deploy for ASA Physio RC-2 (SMS schema catch-up through 0022).
+# Pinned Production deploy for ASA Physio RC-3 (visit-documents + SMS line through 0023).
 #
 # Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
 # against APP_REPO (/opt/asa-physio). systemd runs uvicorn from WorkingDirectory=APP_REPO,
@@ -10,14 +10,14 @@
 #
 # Phase order (fail closed; live files unchanged until stage tests pass):
 #   1) preflight + SMS proof + DB backup
-#   2) snapshot live api/migrations/public/build_static.py → releases/pre-rc2-live-…
-#      with SCHEMA_MIGRATIONS=<live count>, HEAD, dirty markers (no live mutate)
-#   3) git archive APP_SHA → stage; build static; checksum migrations
+#   2) snapshot live api/migrations/public/build_static.py → releases/pre-rc3-live-…
+#      with SCHEMA_MIGRATIONS=<live PRE_MIG>, HEAD, dirty markers (no live mutate)
+#   3) git archive APP_SHA → stage; build static; checksum migrations 0018…0023
 #   4) ruff + pytest INSIDE stage (before any live replace)
-#   5) snapshot stage → releases/<rc2-id>/
+#   5) snapshot stage → releases/<rc3-id>/ (SCHEMA_MIGRATIONS=23)
 #   6) preserve live extras explicitly; install stage → live; verify-live-install
 #   7) migrate allowlist; systemctl restart; readyz/healthz/booking
-#   8) any post-install failure → code rollback to pre-rc2-live snapshot (no DB restore)
+#   8) any post-install failure → code rollback to pre-rc3-live snapshot (no DB restore)
 #
 # Usage:
 #   CONFIRM_PRODUCTION=YES \
@@ -26,20 +26,22 @@
 #   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 set -euo pipefail
 
-REQUIRED_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
+REQUIRED_SHA="d65e563a6d848788dfad268793d7813400c136b0"
 ENVNAME="production"
-ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022"
-EXPECTED_MIG_COUNT=22
+ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"
+EXPECTED_MIG_COUNT=23
 MIG_0018="migrations/0018_patient_sms_consent.sql"
 MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
 MIG_0020="migrations/0020_sms_live_eligible.sql"
 MIG_0021="migrations/0021_sms_admin_live_unique.sql"
 MIG_0022="migrations/0022_sms_uncertain_idempotent_cost.sql"
+MIG_0023="migrations/0023_appointment_documents.sql"
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
 CHECKSUM_0020="1525aeaa8d09d7a15737e617a078c367fc5260b2ddaca5c0c854e8ff8d0c2e50"
 CHECKSUM_0021="91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
 CHECKSUM_0022="1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
+CHECKSUM_0023="ccf86daebdd40014b4169e076f4dbc7b6550c02729c53b0c77e9fa152d3509f4"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 GUARDS_RELPATH="ops/production_pin_guards.py"
 ROLLBACK_RELPATH="ops/rollback.sh"
@@ -47,6 +49,7 @@ UNIT_NAME="asa-physio"
 INSTALL_DIRS=(api migrations public)
 INSTALL_FILES=(build_static.py)
 RC1_FORBIDDEN_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
+RC2_PREV_APP_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --exclude '.pytest_cache/')
 
 die() { echo "✘ $*" >&2; exit 1; }
@@ -190,13 +193,9 @@ PRE_APPTS="$(count_sql "$DB_PATH" appointments)"
 PRE_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 PRE_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} treatment_sessions=${PRE_TREATMENT_SESSIONS} schema_migrations=${PRE_MIG}"
-[[ "$PRE_MIG" == "17" || "$PRE_MIG" == "18" || "$PRE_MIG" == "19" \
-   || "$PRE_MIG" == "20" || "$PRE_MIG" == "21" || "$PRE_MIG" == "22" ]] || die \
-  "unexpected schema_migrations count before migrate: ${PRE_MIG} (expected 17..22)"
-# Initial rollback target must be schema-22 because Production DB is already on 22
-# (or will only be rolled back for code after a no-op migrate). Refuse otherwise.
-[[ "$PRE_MIG" == "$EXPECTED_MIG_COUNT" ]] || die \
-  "live schema_migrations=${PRE_MIG}; RC-2 initial rollback snapshot requires ${EXPECTED_MIG_COUNT}"
+# RC-3 requires SMS catch-up already done (schema 22) or visit-docs already applied (23).
+[[ "$PRE_MIG" == "22" || "$PRE_MIG" == "23" ]] || die \
+  "unexpected schema_migrations count before migrate: ${PRE_MIG} (RC-3 requires 22 or 23)"
 
 log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
 BACKUP_KEEP=0 ops/backup.sh
@@ -215,7 +214,7 @@ echo "   backup_bundle=${BACKUP}"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 HEAD_SHORT="$(git rev-parse --short "$HEAD_SHA")"
-PRE_REL="pre-rc2-live-${STAMP}-${HEAD_SHORT}"
+PRE_REL="pre-rc3-live-${STAMP}-${HEAD_SHORT}"
 PRE_RELDIR="releases/${PRE_REL}"
 REL="${STAMP}-$(git rev-parse --short "$REQUIRED_SHA")"
 python3 "$GUARDS_PY" assert-release-id "$REL" \
@@ -224,7 +223,7 @@ RELDIR="releases/$REL"
 STAGE="data/.pin-stage-${REL}"
 PRESERVE="data/local-preserve-${REL}"
 SAFE_ROLLBACK_TARGET="$PRE_REL"
-SAFE_ROLLBACK_SCHEMA="$EXPECTED_MIG_COUNT"
+SAFE_ROLLBACK_SCHEMA="$PRE_MIG"
 LIVE_INSTALL_STARTED=0
 
 # Fail closed: STAGE must be exactly APP_REPO/data/.pin-stage-<REL> (no .., abs escape, symlink).
@@ -288,8 +287,8 @@ rollback_after_install_failure() {
   fi
 }
 
-# --- 2) Live pre-RC2 rollback snapshot (copy only; live paths unchanged) ---
-log "snapshot live install paths → ${PRE_RELDIR} (SCHEMA_MIGRATIONS=${EXPECTED_MIG_COUNT}; no live mutate)"
+# --- 2) Live pre-RC3 rollback snapshot (copy only; live paths unchanged) ---
+log "snapshot live install paths → ${PRE_RELDIR} (SCHEMA_MIGRATIONS=${PRE_MIG}; no live mutate)"
 [[ ! -e "$PRE_RELDIR" ]] || die "pre-snapshot path already exists: $PRE_RELDIR"
 mkdir -p "$PRE_RELDIR"
 for d in "${INSTALL_DIRS[@]}"; do
@@ -303,7 +302,7 @@ done
 python3 "$GUARDS_PY" write-live-pre-snapshot-markers "$PRE_RELDIR" \
   --git-sha "$HEAD_SHA" \
   --script-source-sha "$SCRIPT_SOURCE_SHA" \
-  --schema-migrations "$EXPECTED_MIG_COUNT" \
+  --schema-migrations "$PRE_MIG" \
   --dirty-count "$DIRTY_COUNT" \
   --dirty-status "$DIRTY_STATUS" \
   || die "failed writing pre-snapshot markers"
@@ -319,11 +318,11 @@ python3 "$GUARDS_PY" write-live-pre-snapshot-markers "$PRE_RELDIR" \
 python3 "$GUARDS_PY" verify-release "$PRE_RELDIR" \
   || die "pre-snapshot incomplete"
 python3 "$GUARDS_PY" assert-live-pre-snapshot "$PRE_RELDIR" \
-  --expected-schema "$EXPECTED_MIG_COUNT" \
-  || die "pre-snapshot failed schema-22 validation"
+  --expected-schema "$PRE_MIG" \
+  || die "pre-snapshot failed schema-${PRE_MIG} validation"
 # Eligible for rollback.sh (schema marker only; forbid SHA disabled at rollback time).
 python3 "$GUARDS_PY" assert-rollback-release "$PRE_RELDIR" \
-  --expected-schema "$EXPECTED_MIG_COUNT" \
+  --expected-schema "$PRE_MIG" \
   --forbid-git-sha "" \
   || die "pre-snapshot not rollback-eligible"
 echo "   initial_rollback_target=${PRE_REL}"
@@ -353,24 +352,19 @@ log "build static inside stage"
 ) || die "staged static build failed — live untouched"
 
 [[ -f "$STAGE/$MIG_0018" && -f "$STAGE/$MIG_0019" && -f "$STAGE/$MIG_0020" \
-   && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" ]] \
+   && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" && -f "$STAGE/$MIG_0023" ]] \
   || die "pinned migration files missing from staged APP_SHA tree"
-# 0023_appointment_documents.sql may exist in the git tree for Staging, but RC-2
-# Production pin must never allowlist, stage, or apply it (ALLOWED stays 0018..0022).
+[[ -f "$STAGE/api/visit_docs.py" ]] || die "visit_docs.py missing from staged APP_SHA tree"
 case ",${ALLOWED_MIG_VERSIONS}," in
-  *,0023,*) die "RC-2 pin must not allowlist migration 0023" ;;
+  *,0023,*) ;;
+  *) die "RC-3 pin must allowlist migration 0023" ;;
 esac
-if [[ -f "$STAGE/migrations/0023_appointment_documents.sql" ]]; then
-  log "note: stripping 0023_appointment_documents.sql from STAGE (Staging-only; not in ALLOWED_MIG_VERSIONS)"
-  rm -f "$STAGE/migrations/0023_appointment_documents.sql"
-fi
-[[ ! -f "$STAGE/migrations/0023_appointment_documents.sql" ]] \
-  || die "RC-2 pin STAGE must not contain migration 0023"
 [[ "$(sha_file "$STAGE/$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$STAGE/$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
 [[ "$(sha_file "$STAGE/$MIG_0020")" == "$CHECKSUM_0020" ]] || die "checksum mismatch: $MIG_0020"
 [[ "$(sha_file "$STAGE/$MIG_0021")" == "$CHECKSUM_0021" ]] || die "checksum mismatch: $MIG_0021"
 [[ "$(sha_file "$STAGE/$MIG_0022")" == "$CHECKSUM_0022" ]] || die "checksum mismatch: $MIG_0022"
+[[ "$(sha_file "$STAGE/$MIG_0023")" == "$CHECKSUM_0023" ]] || die "checksum mismatch: $MIG_0023"
 [[ -d "$STAGE/public" && -n "$(ls -A "$STAGE/public" 2>/dev/null || true)" ]] \
   || die "staged public/ missing or empty after build"
 
@@ -391,8 +385,8 @@ log "stage checks: ruff + pytest (live paths not replaced yet)"
       python3 -m pytest -q
 ) || die "stage ruff/pytest failed — aborting before live install"
 
-# --- 5) Immutable RC-2 release snapshot from stage ---
-log "snapshot immutable RC-2 release $REL"
+# --- 5) Immutable RC-3 release snapshot from stage ---
+log "snapshot immutable RC-3 release $REL"
 mkdir -p "$RELDIR"
 rsync -a "${RSYNC_EXCLUDES[@]}" \
   "$STAGE/api" "$STAGE/migrations" "$STAGE/public" \
@@ -405,7 +399,7 @@ python3 "$GUARDS_PY" verify-release "$RELDIR" \
 python3 "$GUARDS_PY" assert-rollback-release "$RELDIR" \
   --expected-schema "$EXPECTED_MIG_COUNT" \
   --forbid-git-sha "$RC1_FORBIDDEN_SHA" \
-  || die "release failed schema-22 rollback eligibility check"
+  || die "release failed schema-23 rollback eligibility check"
 
 # --- 6) Preserve live + explicit extras, then install ---
 log "preserve live install paths → ${PRESERVE}"
@@ -518,7 +512,7 @@ fi
 cleanup_stage
 trap - EXIT
 
-echo "✔ pinned production deploy ok (RC-2)"
+echo "✔ pinned production deploy ok (RC-3)"
 echo "   recorded_head=${HEAD_SHA}"
 echo "   recorded_dirty_status=${DIRTY_STATUS}"
 echo "   recorded_service_state=${SERVICE_STATE}"
@@ -533,4 +527,4 @@ echo "   installed_paths=api/,migrations/,public/,build_static.py"
 echo "   stage_tests=ruff+pytest (before live install)"
 echo "   post_install_checks=migrate counts + systemctl restart + wait-live-health(40×0.5s, booking)"
 echo "   note: live SMS/notify/reminder unchanged (SMS_PROVIDER=smsir, REMINDER_BACKGROUND=1, NOTIFY_PROVIDER=proven live); migrate child only used webhook/webhook/0 overlays"
-echo "   note: code rollback target is schema-${EXPECTED_MIG_COUNT} snapshot ${SAFE_ROLLBACK_TARGET}"
+echo "   note: code rollback target is schema-${SAFE_ROLLBACK_SCHEMA} snapshot ${SAFE_ROLLBACK_TARGET}"

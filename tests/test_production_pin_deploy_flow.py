@@ -1,4 +1,4 @@
-"""Contract tests for RC-2 pin deploy ordering, failure rollback, and noise handling."""
+"""Contract tests for RC-3 pin deploy ordering, failure rollback, and noise handling."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def test_deploy_script_rollbacks_on_post_install_failures():
     assert "wait-live-health" in text
     assert "DB not restored" in text
     assert "SAFE_ROLLBACK_TARGET" in text
-    assert "pre-rc2-live-" in text
+    assert "pre-rc3-live-" in text
     assert "run_bundle_rollback" in text
     assert "automatic rollback failed" in text
     assert "rollback install OK" in text
@@ -70,12 +70,12 @@ def test_deploy_script_rollbacks_on_post_install_failures():
     assert "stage ruff/pytest failed — aborting before live install" in text
 
 
-def test_deploy_requires_live_schema_22_for_initial_snapshot():
+def test_deploy_requires_live_schema_22_or_23_for_initial_snapshot():
     text = DEPLOY_SH.read_text(encoding="utf-8")
-    assert "initial rollback snapshot requires" in text
-    assert 'PRE_MIG" == "$EXPECTED_MIG_COUNT"' in text.replace(" ", "") or (
-        '[[ "$PRE_MIG" == "$EXPECTED_MIG_COUNT" ]]' in text
-    )
+    assert '[[ "$PRE_MIG" == "22" || "$PRE_MIG" == "23" ]]' in text
+    assert "RC-3 requires 22 or 23" in text
+    assert 'SAFE_ROLLBACK_SCHEMA="$PRE_MIG"' in text
+    assert "EXPECTED_MIG_COUNT=23" in text
 
 
 def test_stage_failure_leaves_simulated_live_untouched(tmp_path: Path):
@@ -89,9 +89,9 @@ def test_stage_failure_leaves_simulated_live_untouched(tmp_path: Path):
 
 
 def test_install_failure_path_can_restore_from_pre_snapshot(tmp_path: Path):
-    """Successful code rollback from a schema-22 pre-snapshot restores payload files."""
+    """Successful code rollback from a schema-22 pre-rc3 snapshot restores payload files."""
     live = tmp_path / "app"
-    pre = tmp_path / "releases" / "pre-rc2-live-test"
+    pre = tmp_path / "releases" / "pre-rc3-live-test"
     broken = tmp_path / "releases" / "broken-new"
     _complete_payload(live, body="original")
     _complete_payload(pre, body="original")
@@ -271,7 +271,7 @@ def test_bundle_rollback_never_executes_old_app_repo_rollback(tmp_path: Path):
             "-c",
             "ENVNAME=production EXPECTED_SCHEMA=22 FORBID_GIT_SHA= "
             'APP_REPO="$1" GUARDS_PY="$2" REQUIRE_BUNDLE_GUARDS=1 '
-            'bash "$3" pre-rc2-live-demo',
+            'bash "$3" pre-rc3-live-demo',
             "_",
             str(app),
             str(bundle / "production_pin_guards.py"),

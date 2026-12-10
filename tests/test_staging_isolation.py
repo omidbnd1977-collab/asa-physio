@@ -246,7 +246,7 @@ def test_rollback_staging_default_unit_ignores_inherited_production_unit(tmp_pat
     """ENVNAME=staging always selects asa-physio-staging, never production."""
     rollback = ROLLBACK_SH.read_text(encoding="utf-8")
     start = rollback.index('ENVNAME="${ENVNAME:-staging}"')
-    end = rollback.index('EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-22}"', start)
+    end = rollback.index('EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-23}"', start)
     block = rollback[start:end]
     harness = tmp_path / "unit_default.sh"
     harness.write_text(

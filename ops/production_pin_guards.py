@@ -1,4 +1,4 @@
-"""Guards for the RC-2 pinned Production deploy (SCRIPT_SHA tooling only).
+"""Guards for the RC-3 pinned Production deploy (SCRIPT_SHA tooling only).
 
 These helpers are extracted into the external pin bundle and must not depend on
 application-tree files at APP_SHA.
@@ -100,7 +100,7 @@ RELEASE_REQUIRED_FILES = (
 )
 INSTALL_DIRS = RELEASE_REQUIRED_DIRS
 INSTALL_FILES = ("build_static.py",)
-DEFAULT_EXPECTED_SCHEMA = 22
+DEFAULT_EXPECTED_SCHEMA = 23
 RC1_FORBIDDEN_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 # Byte-identical install compares ignore these; rsync install also excludes them.
 INSTALL_NOISE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
@@ -525,7 +525,7 @@ def write_live_pre_snapshot_markers(
     dirty_count: int,
     dirty_status: str,
 ) -> None:
-    """Write validation markers for a live pre-RC2 rollback snapshot (no live mutate)."""
+    """Write validation markers for a live pre-RC3 rollback snapshot (no live mutate)."""
     if not git_sha.strip():
         raise ValueError("git_sha required")
     if schema_migrations < 1:
@@ -537,7 +537,7 @@ def write_live_pre_snapshot_markers(
     (reldir / "HEAD_SHA").write_text(git_sha.strip() + "\n", encoding="utf-8")
     (reldir / "DIRTY_COUNT").write_text(f"{dirty_count}\n", encoding="utf-8")
     (reldir / "DIRTY_STATUS").write_text(dirty_status.rstrip() + "\n", encoding="utf-8")
-    (reldir / "SOURCE").write_text("live-pre-rc2\n", encoding="utf-8")
+    (reldir / "SOURCE").write_text("live-pre-rc3\n", encoding="utf-8")
     (reldir / "INITIAL_ROLLBACK_TARGET").write_text("1\n", encoding="utf-8")
 
 
@@ -559,8 +559,8 @@ def assert_live_pre_snapshot(
         if (reldir / "SOURCE").is_file()
         else ""
     )
-    if source != "live-pre-rc2":
-        raise RuntimeError(f"pre-snapshot {reldir.name} missing SOURCE=live-pre-rc2")
+    if source != "live-pre-rc3":
+        raise RuntimeError(f"pre-snapshot {reldir.name} missing SOURCE=live-pre-rc3")
     if not (reldir / "INITIAL_ROLLBACK_TARGET").is_file():
         raise RuntimeError(f"pre-snapshot {reldir.name} missing INITIAL_ROLLBACK_TARGET")
     git_sha = read_release_git_sha(reldir)
@@ -645,7 +645,7 @@ def wait_live_health(
     base_url: str,
     attempts: int = DEFAULT_HEALTH_ATTEMPTS,
     interval_s: float = DEFAULT_HEALTH_INTERVAL_S,
-    expected_migrations: int | None = 22,
+    expected_migrations: int | None = 23,
     require_booking: bool = False,
     getter: HttpGetter | None = None,
     sleeper: Callable[[float], None] | None = None,
@@ -1114,7 +1114,7 @@ def _cmd_remove_safe_stage(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RC-2 production pin deploy guards")
+    parser = argparse.ArgumentParser(description="RC-3 production pin deploy guards")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_sms = sub.add_parser(
@@ -1144,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
         "--expected-schema",
         type=int,
         default=DEFAULT_EXPECTED_SCHEMA,
-        help="Required SCHEMA_MIGRATIONS value (default 22)",
+        help="Required SCHEMA_MIGRATIONS value (default 23)",
     )
     p_rb.add_argument(
         "--forbid-git-sha",
@@ -1171,7 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pre = sub.add_parser(
         "write-live-pre-snapshot-markers",
-        help="Write SCHEMA/HEAD/DIRTY markers for a live pre-RC2 rollback snapshot",
+        help="Write SCHEMA/HEAD/DIRTY markers for a live pre-RC3 rollback snapshot",
     )
     p_pre.add_argument("reldir", help="Destination releases/<id> directory")
     p_pre.add_argument("--git-sha", required=True)
@@ -1187,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pre_ok = sub.add_parser(
         "assert-live-pre-snapshot",
-        help="Validate live pre-RC2 snapshot markers + SCHEMA_MIGRATIONS",
+        help="Validate live pre-RC3 snapshot markers + SCHEMA_MIGRATIONS",
     )
     p_pre_ok.add_argument("reldir", help="Path to releases/<id>")
     p_pre_ok.add_argument(

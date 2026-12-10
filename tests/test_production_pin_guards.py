@@ -1,4 +1,4 @@
-"""Unit tests for RC-2 production pin guards (live SMS policy + release verify)."""
+"""Unit tests for RC-3 production pin guards (live SMS policy + release verify)."""
 
 from __future__ import annotations
 
@@ -378,18 +378,18 @@ def test_verify_release_rejects_empty_dir(tmp_path: Path):
         verify_release_snapshot(rel)
 
 
-def test_assert_rollback_release_requires_schema_22(tmp_path: Path):
+def test_assert_rollback_release_requires_schema_23(tmp_path: Path):
     rel = tmp_path / "releases" / "bad"
     _complete_release(rel, schema="19", git_sha="7db56b68deadbeef")
     with pytest.raises(RuntimeError, match="SCHEMA_MIGRATIONS=19"):
-        assert_rollback_release_compatible(rel, expected_schema=22)
+        assert_rollback_release_compatible(rel, expected_schema=23)
 
 
 def test_assert_rollback_release_rejects_rc1_git_sha(tmp_path: Path):
     rel = tmp_path / "releases" / "rc1"
-    _complete_release(rel, schema="22", git_sha="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635")
+    _complete_release(rel, schema="23", git_sha="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635")
     with pytest.raises(RuntimeError, match="forbidden"):
-        assert_rollback_release_compatible(rel, expected_schema=22)
+        assert_rollback_release_compatible(rel, expected_schema=23)
 
 
 def test_verify_live_matches_release_ok_and_detects_drift(tmp_path: Path):
@@ -431,7 +431,7 @@ def test_verify_live_ignores_pycache_but_flags_real_extras(tmp_path: Path):
 
 
 def test_live_pre_snapshot_markers_and_assert(tmp_path: Path):
-    rel = tmp_path / "releases" / "pre-rc2-live-demo"
+    rel = tmp_path / "releases" / "pre-rc3-live-demo"
     _complete_release(rel, schema="22", git_sha="832d95b8b37c3f46787596b307aaa844ae9052b3")
     write_live_pre_snapshot_markers(
         rel,
@@ -460,7 +460,7 @@ def test_deploy_script_fails_closed_on_release_copy_and_keeps_old_releases():
     text = DEPLOY_SH.read_text(encoding="utf-8")
     assert "git archive" in text
     assert "verify-live-install" in text
-    assert "pre-rc2-live-" in text
+    assert "pre-rc3-live-" in text
     assert "assert-live-pre-snapshot" in text
     assert "local-preserve-" in text
     assert "unknown-extras" in text
