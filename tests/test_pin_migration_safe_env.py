@@ -40,13 +40,18 @@ def test_migrate_safe_environ_overlays_without_mutating_base():
 
 def test_migrate_child_isolates_intended_live_smsir_parent():
     """Proof: live smsir + REMINDER_BACKGROUND=1 parent stays unchanged; child is webhook/0."""
-    from ops.production_pin_guards import assert_live_service_settings, assert_migrate_safe_env
+    from ops.production_pin_guards import (
+        EXPECTED_LIVE_SMS_SENDER,
+        assert_live_service_settings,
+        assert_migrate_safe_env,
+    )
 
     parent = {
         "APP_ENV": "production",
         "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "webhook",  # effective VPS-style notify (historical sink)
         "REMINDER_BACKGROUND": "1",
+        "SMS_SENDER": EXPECTED_LIVE_SMS_SENDER,
         "SECRET_KEY": "parent-secret-untouched",
     }
     parent_snapshot = dict(parent)
@@ -54,6 +59,7 @@ def test_migrate_child_isolates_intended_live_smsir_parent():
         "SMS_PROVIDER": "smsir",
         "NOTIFY_PROVIDER": "webhook",
         "REMINDER_BACKGROUND": "1",
+        "SMS_SENDER": EXPECTED_LIVE_SMS_SENDER,
     }
     child = migrate_safe_environ(parent)
     assert parent == parent_snapshot

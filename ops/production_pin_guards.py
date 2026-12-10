@@ -74,6 +74,9 @@ REQUIRED_LIVE_SERVICE = {
     "SMS_PROVIDER": "smsir",
     "REMINDER_BACKGROUND": "1",
 }
+# Dedicated SMS.ir service line (panel lineNumber). Public identifier, not a secret.
+# Must match Production ``SMS_SENDER``; previous lines must not remain active.
+EXPECTED_LIVE_SMS_SENDER = "9981800104"
 # Exact allowlist for clinic notify on the live service (not the migrate child).
 ALLOWED_LIVE_NOTIFY_PROVIDERS = frozenset({"webhook", "smsir"})
 FORBIDDEN_LIVE_NOTIFY_PROVIDERS = frozenset({"file", "telegram"})
@@ -113,7 +116,13 @@ _UNIT_ENV = re.compile(r"^Environment=(.+)$")
 _UNIT_ENVFILE = re.compile(r"^EnvironmentFile=(-?)(.+)$")
 
 # Keys that assert-sms / live proof may print. Everything else in env files is secret.
-LIVE_POLICY_PRINT_KEYS = ("SMS_PROVIDER", "NOTIFY_PROVIDER", "REMINDER_BACKGROUND")
+# SMS_SENDER is the public service line number (safe to print); never print API keys.
+LIVE_POLICY_PRINT_KEYS = (
+    "SMS_PROVIDER",
+    "NOTIFY_PROVIDER",
+    "REMINDER_BACKGROUND",
+    "SMS_SENDER",
+)
 
 
 def _strip_unit_value(raw: str) -> str:
@@ -271,8 +280,9 @@ def resolve_effective_env(
 def assert_live_service_settings(env: dict[str, str]) -> dict[str, str]:
     """Fail closed unless live systemd SMS/notify/reminder match Production policy.
 
-    Does not validate or require secrets (API keys, phones). Callers must never print
-    secret values from ``env``.
+    Validates the public SMS.ir service line (``SMS_SENDER``) against
+    ``EXPECTED_LIVE_SMS_SENDER``. Does not validate or require secrets (API keys,
+    admin phones). Callers must never print secret values from ``env``.
     """
     proven: dict[str, str] = {}
     missing: list[str] = []
@@ -300,6 +310,17 @@ def assert_live_service_settings(env: dict[str, str]) -> dict[str, str]:
             )
         else:
             proven["NOTIFY_PROVIDER"] = notify
+
+    if "SMS_SENDER" not in env:
+        missing.append("SMS_SENDER")
+    else:
+        sender = (env["SMS_SENDER"] or "").strip()
+        if sender != EXPECTED_LIVE_SMS_SENDER:
+            wrong.append(
+                f"SMS_SENDER={sender!r} (required service line {EXPECTED_LIVE_SMS_SENDER!r})"
+            )
+        else:
+            proven["SMS_SENDER"] = sender
 
     if missing or wrong:
         parts: list[str] = []

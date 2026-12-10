@@ -35,7 +35,7 @@ Never commit real values.
 | `SECRET_KEY` | Sessions / CSRF |
 | `SMS_PROVIDER=smsir` | Live patient/clinic SMS path |
 | `SMS_API_KEY` | SMS.ir panel API key |
-| `SMS_SENDER` | Dedicated numeric line number |
+| `SMS_SENDER=9981800104` | Dedicated SMS.ir service line (`lineNumber`). Replace any previous line; do not leave the old number active in `.env.production`, systemd `Environment=`, or runtime overrides. |
 | `SMS_IR_ALLOWED_KINDS` | Comma-separated allowlist (see below) |
 | `NOTIFY_PROVIDER=smsir` | Clinic lead / admin booking alerts via SMS.ir |
 | `ADMIN_NOTIFICATION_PHONE` | Destination for admin Verify / notify |
@@ -71,10 +71,27 @@ sudo systemctl restart asa-physio.service
 Confirm with `curl -fsS http://127.0.0.1:8080/api/readyz` (`notify_provider` should
 reflect the live notify provider, not a dead webhook).
 
+## Service line (`SMS_SENDER`)
+
+Production bulk SMS uses `SMS_SENDER` as SMS.ir `lineNumber` (see `api/sms._smsir_line_number`).
+The active Production line is **`9981800104`**.
+
+Operator checklist when the panel line changes (no API key rotation required):
+
+1. In `.env.production` and any `/etc/asa-physio/runtime-overrides.env` / systemd drop-in: set `SMS_SENDER=9981800104` and remove the previous value.
+2. In the SMS.ir panel: assign send/Verify traffic to line `9981800104`; disable the old line for this app.
+3. In the SMS.ir panel: point «انتقال دریافتی‌ها» (inbound divert) at the new line to  
+   `POST https://<host>/api/sms/inbound/smsir/<SMS_INBOUND_SECRET>` (or the path/header form already in use). Remove divert on the old line.
+4. Restart is required for the running process to pick up ENV — do that only with explicit approval.
+5. Production pin preflight (`assert-sms`) requires effective `SMS_SENDER` to equal `9981800104`.
+
+Verify API calls do not send `lineNumber` in the JSON body; the panel still binds Verify templates to a line, so step 2 matters even when most traffic is Verify.
+
 ## Inbound replies (1 / 2)
 
-1. Configure SMS.ir (or gateway) divert to `POST https://<host>/api/sms/inbound`.
-2. Send header `X-SMS-Secret: <SMS_INBOUND_SECRET>`.
+1. Configure SMS.ir (or gateway) divert **on line `9981800104`** to  
+   `POST https://<host>/api/sms/inbound/smsir/<SMS_INBOUND_SECRET>` (preferred) or the legacy header form.
+2. Send header `X-SMS-Secret: <SMS_INBOUND_SECRET>` when not using the path-token URL.
 3. Normalize phones to `09xxxxxxxxx`.
 
 Without inbound, `confirm_request` still sends; attendance will not auto-update.
@@ -90,10 +107,10 @@ Without inbound, `confirm_request` still sends; attendance will not auto-update.
 
 ## What the operator must supply
 
-1. Valid SMS.ir API key and line number (panel).
-2. Verify templates already mapped in code (booked / confirm / status / admin).
+1. Valid SMS.ir API key (unchanged unless the panel rotates it) and service line **`9981800104`**.
+2. Verify templates already mapped in code (booked / confirm / status / admin / rescheduled).
 3. Admin notification mobile number.
-4. Inbound divert URL + shared secret.
+4. Inbound divert URL + shared secret on the **new** line.
 5. Explicit approval to leave the webhook sink and enable `REMINDER_BACKGROUND=1`.
 6. A short live test plan using a clinic-owned test phone (not a real patient).
 

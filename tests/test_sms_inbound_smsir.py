@@ -311,7 +311,7 @@ class TestSmsIrDivertEndpoint:
             _divert_url(),
             params={
                 "from": "9121112233",
-                "to": "3000",
+                "to": "9981800104",
                 "text": "1",
                 "date": "1403/01/01 12:00:00",
             },
