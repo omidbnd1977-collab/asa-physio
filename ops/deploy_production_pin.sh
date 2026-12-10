@@ -378,10 +378,15 @@ log "stage checks: ruff + pytest (live paths not replaced yet)"
   cd "$STAGE"
   ruff check api tests build_static.py
   ruff format --check api tests build_static.py
+  # Unset live secrets/paths (incl. SMS_SENDER) so stage pytest cannot inherit
+  # Production env. PIN_GIT_DIR lets pin-bundle tests read objects from APP_REPO
+  # while cwd is the git-archive stage (no .git). Does not modify live SMS config.
   env -u DB_PATH -u BACKUP_DIR -u NOTIFY_PROVIDER -u NOTIFY_WEBHOOK -u NOTIFY_FILE \
       -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u ALERT_WEBHOOK -u AI_API_KEY \
       -u SECRET_KEY -u APP_ENV -u STATIC_DIR \
       -u SMS_PROVIDER -u SMS_API_KEY -u SMS_WEBHOOK -u SMS_IR_ALLOWED_KINDS \
+      -u SMS_SENDER \
+      PIN_GIT_DIR="$APP_REPO/.git" \
       python3 -m pytest -q
 ) || die "stage ruff/pytest failed — aborting before live install"
 
