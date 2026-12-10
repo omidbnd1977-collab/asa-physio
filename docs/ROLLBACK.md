@@ -12,7 +12,7 @@ Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده
 
 ### جداسازی APP_SHA و SCRIPT_SHA (الگوی امن RC-1، مقادیر RC-3)
 
-- **کد برنامه (APP_SHA):** دقیقاً `96f8a8767ee2c2ba0bf0f955f2fd4e46946240ae`  
+- **کد برنامه (APP_SHA):** دقیقاً `0e6d56b67f1c6d023725af1f5368c2018966bcf5`  
   (شامل `api/visit_docs.py`، migrationهای `0018`…`0023`، گارد خط پیامک `9981800104`، و جداسازی Staging)
 - **ابزار Deploy (SCRIPT_SHA):** commit tooling پین RC-3 که `ops/deploy_production_pin.sh` را با allowlist `0018…0023` و `EXPECTED_MIG_COUNT=23` و `REQUIRED_SHA` برابر همین APP_SHA دارد. باید **descendant** از APP_SHA باشد.
 - پین اسکریپت هر migration خارج از allowlist را fail-closed رد می‌کند؛ `0023` برای RC-3 **داخل** allowlist و STAGE الزامی است.
@@ -22,7 +22,7 @@ Staging/drill همچنان می‌تواند از `ops/deploy.sh` استفاده
 ```bash
 cd /opt/asa-physio
 git fetch origin <rc3-branch-or-main>
-git cat-file -t 96f8a8767ee2c2ba0bf0f955f2fd4e46946240ae
+git cat-file -t 0e6d56b67f1c6d023725af1f5368c2018966bcf5
 git cat-file -t <SCRIPT_SHA>
 ```
 

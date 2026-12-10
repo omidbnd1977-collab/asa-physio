@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Application pin: visit-docs + migrations through 0023 + SMS line guard.
-APP_SHA = "96f8a8767ee2c2ba0bf0f955f2fd4e46946240ae"
+APP_SHA = "0e6d56b67f1c6d023725af1f5368c2018966bcf5"
 RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 RC2_PREV_APP_SHA = "7db56b68d74a330650bb1fad7c03dfccfaae2c16"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
