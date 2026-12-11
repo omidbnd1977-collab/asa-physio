@@ -2860,7 +2860,8 @@ def test_public_free_consultation_cta_links():
                 f"{tree}/{name}: free-consult CTA must not link to Instagram"
             )
             assert "تب تماس" not in body
-            assert 'href="tel:09024648159"' in body, (tree, name)
+            assert "tel:" not in body.lower(), (tree, name)
+            assert "09024648159" in body, (tree, name)
             pm = primary.search(body)
             assert pm, f"{tree}/{name}: missing data-cta=free-consult primary"
             href = pm.group("href") or pm.group("href2")
