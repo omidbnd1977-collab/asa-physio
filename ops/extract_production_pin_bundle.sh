@@ -2,7 +2,7 @@
 # Extract Production pin deploy tooling from SCRIPT_SHA without changing HEAD.
 #
 # Separation of concerns (RC-3):
-# - Application tree will run at APP_SHA (ca47e97… — visit-docs + Friday/CTA + stage pin pytest)
+# - Application tree will run at APP_SHA (1bc68c8… — visit-docs + Friday/CTA + stage pin pytest)
 # - Deploy/rollback/guards bytes come only from SCRIPT_SHA (RC-3 tooling; descendant of APP_SHA)
 #
 # Does NOT: checkout, reset, migrate, restart, or touch the database.
@@ -18,7 +18,7 @@
 #     APP_REPO=... PIN_BUNDLE_DIR=... SCRIPT_SHA=... bash
 set -euo pipefail
 
-APP_SHA="ca47e97d8d1f54da1a3c3a07df3ef33562628b31"
+APP_SHA="1bc68c85922835440ac99b30513da96636bceab0"
 SCRIPT_PATH="ops/deploy_production_pin.sh"
 EXTRACT_PATH="ops/extract_production_pin_bundle.sh"
 GUARDS_PATH="ops/production_pin_guards.py"

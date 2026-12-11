@@ -26,7 +26,7 @@
 #   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 set -euo pipefail
 
-REQUIRED_SHA="ca47e97d8d1f54da1a3c3a07df3ef33562628b31"
+REQUIRED_SHA="1bc68c85922835440ac99b30513da96636bceab0"
 ENVNAME="production"
 ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"
 EXPECTED_MIG_COUNT=23
