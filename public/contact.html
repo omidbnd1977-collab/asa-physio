@@ -6,7 +6,7 @@
 <title>تماس و درخواست مشاوره | آسا فیزیو کلینیک قشم</title>
 <meta name="description" content="جزیره قشم، میدان ولایت (ساعت)، ساختمان محسنین، طبقه دوم — ۰۹۰۲۴۶۴۸۱۵۹ — مشاوره رایگان.">
 <meta name="theme-color" content="#04101f">
-<link rel="stylesheet" href="style.17bb787ae1.css">
+<link rel="stylesheet" href="style.a87d39e21c.css">
 </head>
 <body>
 
@@ -216,8 +216,8 @@
       <h2>اولین جلسه‌ی مشاوره شما رایگان است</h2>
       <p>برای بررسی وضعیت و انتخاب بهترین روش درمان، همین حالا با آسا فیزیو تماس بگیرید.</p>
       <div class="btns">
-        <a class="btn btn-primary" href="#consultForm">درخواست مشاوره رایگان</a>
-        <a class="btn btn-ghost" href="https://instagram.com/asa_physio_clinic" target="_blank" rel="noopener">پیام در اینستاگرام</a>
+        <a class="btn btn-primary" data-cta="free-consult" href="#consultForm">درخواست مشاوره رایگان</a>
+        <a class="btn btn-ghost" href="#contact">تب تماس</a>
       </div>
     </div>
   </div>
@@ -444,6 +444,24 @@ function flash(msg,isErr){
 }
 const PHONE_TXT='0902 46 48 159';
 const bf=document.getElementById('consultForm');
+/* Deep-link from free-consult CTAs: land on form under sticky nav (mobile + desktop). */
+(function focusConsultFromHash(){
+  const hash=(location.hash||'').toLowerCase();
+  if(hash!=='#consultform'||!bf)return;
+  const go=()=>{
+    bf.scrollIntoView({behavior:'smooth',block:'start'});
+    const first=bf.querySelector('input:not([type=hidden]),select,textarea');
+    if(first&&typeof first.focus==='function'){
+      try{first.focus({preventScroll:true});}catch(_){first.focus();}
+    }
+  };
+  requestAnimationFrame(()=>setTimeout(go,60));
+})();
+addEventListener('hashchange',()=>{
+  if((location.hash||'').toLowerCase()==='#consultform'&&bf){
+    bf.scrollIntoView({behavior:'smooth',block:'start'});
+  }
+});
 if(bf){
   const F={name:'nm',phone:'ph',service:'sv',note:'ms'};
   const clearErrs=()=>Object.values(F).forEach(id=>{

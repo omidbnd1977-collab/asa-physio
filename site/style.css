@@ -33,6 +33,8 @@ a{color:inherit;text-decoration:none}
 ul{list-style:none}
 img{max-width:100%;display:block}
 section{position:relative;scroll-margin-top:96px}
+/* Sticky header offset for consultation CTA deep-links (desktop + mobile). */
+#consultForm,#contact{scroll-margin-top:108px}
 .wrap{width:min(92%,var(--maxw));margin-inline:auto;position:relative;z-index:2}
 ::selection{background:var(--teal);color:#04121f}
 /* scrollbar */

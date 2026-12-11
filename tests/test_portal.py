@@ -2827,9 +2827,11 @@ def test_legacy_appointments_allows_reopened_friday(owner_client):
 
 
 def test_public_free_consultation_cta_links():
+    """Free-consult CTA under «اولین جلسه…» must open contact tab form — never Instagram."""
+    import re
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[1] / "public"
+    root = Path(__file__).resolve().parents[1]
     pages = (
         "about.html",
         "contact.html",
@@ -2839,10 +2841,32 @@ def test_public_free_consultation_cta_links():
         "services.html",
         "treatments.html",
     )
-    for name in pages:
-        html = (root / name).read_text(encoding="utf-8")
-        assert "درخواست مشاوره رایگان" in html, name
-        if name == "contact.html":
-            assert 'href="#consultForm"' in html
-        else:
-            assert "contact.html#consultForm" in html
+    cta_block = re.compile(
+        r"اولین جلسه‌ی مشاوره شما رایگان است(?P<body>.*?)</section>",
+        re.S,
+    )
+    primary = re.compile(
+        r'<a class="btn btn-primary"[^>]*data-cta="free-consult"[^>]*href="(?P<href>[^"]+)"'
+        r'|<a class="btn btn-primary"[^>]*href="(?P<href2>[^"]+)"[^>]*data-cta="free-consult"',
+    )
+    for tree in ("site", "public"):
+        for name in pages:
+            html = (root / tree / name).read_text(encoding="utf-8")
+            assert "درخواست مشاوره رایگان" in html, f"{tree}/{name}"
+            m = cta_block.search(html)
+            assert m, f"missing free-consult CTA section in {tree}/{name}"
+            body = m.group("body")
+            assert "instagram.com" not in body.lower(), (
+                f"{tree}/{name}: free-consult CTA must not link to Instagram"
+            )
+            pm = primary.search(body)
+            assert pm, f"{tree}/{name}: missing data-cta=free-consult primary"
+            href = pm.group("href") or pm.group("href2")
+            if name == "contact.html":
+                assert href == "#consultForm", (tree, name, href)
+                assert 'id="consultForm"' in html
+                assert "focusConsultFromHash" in html or "scrollIntoView" in html
+            else:
+                assert href == "contact.html#consultForm", (tree, name, href)
+            # Same href for all viewports — no separate mobile Instagram target.
+            assert body.count('data-cta="free-consult"') == 1
