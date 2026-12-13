@@ -14,12 +14,13 @@ automatic confirmation reminder. It does **not** contain secrets.
 | Patient self-cancel | `cancelled` | Portal cancel (best-effort; cancel never rolls back) |
 | Staff reschedule + notify | `rescheduled` | Doctor move with notify |
 | Registration welcome | `registered` | Queued but **not** live on SMS.ir (hard ceiling) |
+| Clinic alert on portal register | `admin_patient_registered` | `notify.alert_new_patient` — bulk text to manager; live only if allowlisted |
 
 Live SMS.ir traffic is allowed only for kinds in:
 
 `SMS_IR_ALLOWED_KINDS ∩ SMSIR_HARD_ALLOWED_KINDS`
 
-Hard ceiling (code): `admin_appointment`, `booked`, `confirm_request`, `cancelled`, `rescheduled`.
+Hard ceiling (code): `admin_appointment`, `admin_patient_registered`, `booked`, `confirm_request`, `cancelled`, `rescheduled`.
 
 Empty `SMS_IR_ALLOWED_KINDS` ⇒ **fail-closed** (kinds are written to the local file
 sink as `status=logged`; booking/register still succeed).
@@ -51,6 +52,8 @@ Optional but recommended: `SMS_BUDGET_MONTHLY_USD`, `SMS_UNIT_COST_USD`, `ALERT_
 ```text
 SMS_IR_ALLOWED_KINDS=admin_appointment,booked,confirm_request,cancelled,rescheduled
 ```
+
+`admin_patient_registered` is in the hard ceiling but **not** in the recommended go-live allowlist until an operator explicitly adds it after a separate Production ENV approval. Until then, queued rows use the local file sink (`status=logged`).
 
 ## Runtime overrides on the VPS
 

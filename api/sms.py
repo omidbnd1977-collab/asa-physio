@@ -44,6 +44,15 @@ def body_registered(name: str) -> str:
     )
 
 
+def body_admin_patient_registered(full_name: str, public_id: str) -> str:
+    """Clinic-manager alert for a new portal registration. No phone/NID/medical data."""
+    return (
+        "ثبت‌نام جدید در آسا فیزیو\n"
+        f"نام و نام خانوادگی: {full_name}\n"
+        f"کد پیگیری: {public_id}"
+    )
+
+
 def body_booked(name: str, when: str, code: str) -> str:
     return (
         f"{name} عزیز، نوبت شما در {CLINIC} ثبت شد.\n"
@@ -191,7 +200,19 @@ PATIENT_SMS_KINDS: frozenset[str] = frozenset(
 # Absolute ceiling for live SMS.ir (queue/deliver). ENV may only subset this set.
 # custom / registered / welcome_back / promo-like kinds are intentionally absent.
 SMSIR_HARD_ALLOWED_KINDS: frozenset[str] = frozenset(
-    {"admin_appointment", "booked", "confirm_request", "cancelled", "rescheduled"}
+    {
+        "admin_appointment",
+        "admin_patient_registered",
+        "booked",
+        "confirm_request",
+        "cancelled",
+        "rescheduled",
+    }
+)
+
+# Manager-only queue kinds: never gated on the patient's service-SMS consent.
+ADMIN_SMS_KINDS: frozenset[str] = frozenset(
+    {"admin_appointment", "admin_patient_registered"}
 )
 
 # Legacy clinic-booking notify channel (notify._send_smsir). Not a queue kind;
@@ -469,6 +490,15 @@ def send_smsir(
                 "appointment_id": appointment_id,
             }
         )
+    elif kind == "admin_patient_registered":
+        _assert_admin_patient_registered_destination(
+            {
+                "kind": kind,
+                "phone": phone,
+                "patient_id": patient_id,
+                "appointment_id": appointment_id,
+            }
+        )
     elif kind == NOTIFY_BOOKING_ADMIN_KIND:
         _assert_notify_booking_admin_destination(phone)
     mobile = normalize_mobile(phone)
@@ -520,6 +550,21 @@ def _assert_admin_appointment_destination(msg: dict) -> None:
             raise RuntimeError("ADMIN_NOTIFICATION_PHONE must not equal the patient phone")
 
 
+def _assert_admin_patient_registered_destination(msg: dict) -> None:
+    """Hard gate: admin_patient_registered may only go to ADMIN_NOTIFICATION_PHONE."""
+    admin = normalize_mobile(settings.ADMIN_NOTIFICATION_PHONE or "")
+    if not admin:
+        raise RuntimeError("ADMIN_NOTIFICATION_PHONE is empty")
+    dest = normalize_mobile(str(msg.get("phone") or ""))
+    if dest != admin:
+        raise RuntimeError("admin_patient_registered recipient is not ADMIN_NOTIFICATION_PHONE")
+    patient = _load_patient(msg.get("patient_id"))
+    if patient:
+        patient_phone = normalize_mobile(str(patient.get("phone") or ""))
+        if patient_phone and patient_phone == admin:
+            raise RuntimeError("ADMIN_NOTIFICATION_PHONE must not equal the patient phone")
+
+
 def _assert_notify_booking_admin_destination(phone: str) -> None:
     """Hard gate: notify_booking_admin may only go to ADMIN_NOTIFICATION_PHONE."""
     admin = normalize_mobile(settings.ADMIN_NOTIFICATION_PHONE or "")
@@ -543,6 +588,8 @@ def send_smsir_for_message(msg: dict) -> None:
         raise RuntimeError(f"sms.ir kind {kind!r} is not allowlisted")
     if kind == "admin_appointment":
         _assert_admin_appointment_destination(msg)
+    if kind == "admin_patient_registered":
+        _assert_admin_patient_registered_destination(msg)
     if kind in VERIFY_TEMPLATES:
         built = verify_payload_for_message(msg)
         if built is None:
@@ -675,6 +722,40 @@ def ensure_admin_appointment(
     return int(row["id"])
 
 
+def ensure_admin_patient_registered(
+    phone: str,
+    body: str,
+    patient_id: int,
+) -> int:
+    """Insert one live_eligible admin_patient_registered row, or return the existing live id.
+
+    Uniqueness is ``idx_sms_admin_patient_registered_live_unique`` (live_eligible=1 only).
+    """
+    now = _now()
+    with repo.tx() as conn:
+        conn.execute(
+            "INSERT INTO sms_messages("
+            " patient_id, appointment_id, phone, kind, body, status, provider,"
+            " attempts, last_error, sent_at, created_at, updated_at, live_eligible)"
+            " VALUES (?, NULL, ?, 'admin_patient_registered', ?, 'pending', ?, 0, '', NULL, ?, ?, 1)"
+            " ON CONFLICT(patient_id)"
+            " WHERE kind = 'admin_patient_registered'"
+            "   AND patient_id IS NOT NULL"
+            "   AND live_eligible = 1"
+            " DO NOTHING",
+            (patient_id, phone, body[:600], settings.SMS_PROVIDER, now, now),
+        )
+        row = conn.execute(
+            "SELECT id FROM sms_messages"
+            " WHERE patient_id = ? AND kind = 'admin_patient_registered'"
+            "   AND live_eligible = 1",
+            (patient_id,),
+        ).fetchone()
+    if not row:
+        raise RuntimeError("admin_patient_registered live row missing after upsert")
+    return int(row["id"])
+
+
 def claim_for_send(message_id: int) -> dict | None:
     """Atomically claim only pending/failed rows; never reclaim a sending row."""
     now = _now()
@@ -788,7 +869,12 @@ def deliver(message_id: int, *, attempts: int = 2) -> bool:
         return False
 
     patient_id = rows[0].get("patient_id")
-    if patient_id is not None and not _patient_has_service_sms_consent(patient_id):
+    kind = rows[0].get("kind") or ""
+    if (
+        patient_id is not None
+        and kind not in ADMIN_SMS_KINDS
+        and not _patient_has_service_sms_consent(patient_id)
+    ):
         # Suppress legacy/pending messages too; do not retry them if consent is
         # later granted, because consent must not retroactively authorize old SMS.
         repo.update(

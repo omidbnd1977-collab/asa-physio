@@ -17,6 +17,7 @@ from . import (
     clinical,
     messages,
     metrics,
+    notify,
     patients,
     ratelimit,
     repo,
@@ -283,6 +284,13 @@ async def register(
             mri_warning = "لینک MRI قابل دریافت نیست؛ ثبت‌نام شما انجام شد و پزشک می‌تواند بعداً فایل را بارگذاری کند."
     patient = patients.register(data.model_dump(), med_photo=photo, mri_file=mri, ip=ip)
 
+    notify.alert_new_patient(
+        full_name=patient["full_name"],
+        public_id=patient["public_id"],
+        patient_id=patient["id"],
+        patient_phone=str(patient.get("phone") or ""),
+    )
+
     # layer: the SMS the user asked for — "اطلاعات شما ثبت شد"
     _, sent = sms.send_now(
         patient["phone"],
@@ -528,8 +536,6 @@ async def book(request: Request) -> dict[str, Any]:
         patient_id=p["id"],
         appointment_id=appt["id"],
     )
-    from . import notify
-
     notify.alert_new_appointment(
         name=p["full_name"],
         phone=p["phone"],
