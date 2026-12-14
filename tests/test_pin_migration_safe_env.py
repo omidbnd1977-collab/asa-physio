@@ -240,7 +240,7 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert bad.returncode != 0
     assert "telegram" in (bad.stderr + bad.stdout)
 
-    # Narrower allowlist must fail closed while 0023 remains pending outside it.
+    # Narrower allowlist must fail closed while later migrations remain pending.
     blocked = subprocess.run(
         [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
         cwd=ROOT,
@@ -254,23 +254,36 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "outside allowlist" in blocked_out
     assert "0023" in blocked_out
 
-    # RC-3 Production allowlist includes 0023 and applies it.
-    good = subprocess.run(
-        [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022,0023"],
-        cwd=ROOT,
-        env=seed_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert good.returncode == 0, good.stderr
-    out = good.stdout
-    assert "0018" in out
-    assert "0019" in out
-    assert "0020" in out
-    assert "0021" in out
-    assert "0022" in out
-    assert "0023" in out
+    # RC-3 Production allowlist is 0018…0023. With 0024+ in the tree, stage must
+    # strip those futures (same fail-closed rule) before the pin allowlist applies.
+    future_after_rc3 = sorted((ROOT / "migrations").glob("002[4-9]_*.sql"))
+    parked: list[tuple[Path, Path]] = []
+    for src in future_after_rc3:
+        dest = tmp_path / src.name
+        src.rename(dest)
+        parked.append((src, dest))
+    try:
+        good = subprocess.run(
+            [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022,0023"],
+            cwd=ROOT,
+            env=seed_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert good.returncode == 0, good.stderr
+        out = good.stdout
+        assert "0018" in out
+        assert "0019" in out
+        assert "0020" in out
+        assert "0021" in out
+        assert "0022" in out
+        assert "0023" in out
+        assert "0024" not in out
+    finally:
+        for src, dest in parked:
+            dest.rename(src)
+            assert src.is_file()
 
     # Parent-style env values never written to a .env file by this path.
     assert not (tmp_path / ".env.production").exists()

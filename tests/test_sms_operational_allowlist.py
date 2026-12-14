@@ -75,6 +75,7 @@ class TestOperationalAllowlistGates:
         assert "custom" not in sms.SMSIR_HARD_ALLOWED_KINDS
         assert "registered" not in sms.SMSIR_HARD_ALLOWED_KINDS
         assert "welcome_back" not in sms.SMSIR_HARD_ALLOWED_KINDS
+        assert "admin_patient_registered" in sms.SMSIR_HARD_ALLOWED_KINDS
 
     def test_custom_rejected_even_when_env_lists_it(self, monkeypatch):
         monkeypatch.setattr(settings, "SMS_API_KEY", "panel-key")

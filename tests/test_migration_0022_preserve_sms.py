@@ -267,9 +267,9 @@ def test_0022_mid_migration_failure_rolls_back_and_keeps_sms(tmp_path: Path, mon
 def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path: Path):
     """RC-2 allowlist keeps Production at 0018..0022 / EXPECTED_MIG_COUNT=22.
 
-    With Staging-only 0023 still pending in the tree, ``--only`` must fail closed
-    (same guard as Production pin). After a STAGE-style strip of 0023, allowlist
-    applies exactly through 0022 and never records 0023.
+    With later files (0023+) still pending in the tree, ``--only`` must fail closed
+    (same guard as Production pin). After a STAGE-style strip of those futures,
+    allowlist applies exactly through 0022 and never records them.
     """
     import os
     import subprocess
@@ -296,8 +296,10 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
         "REMINDER_BACKGROUND": "0",
     }
     allowlist = "0018,0019,0020,0021,0022"
+    future_globs = sorted((ROOT / "migrations").glob("002[3-9]_*.sql"))
+    assert future_globs, "expected migrations beyond 0022 in the tree"
 
-    # 0023 present + pending → refuse; apply nothing (Production pin fail-closed).
+    # Later migrations present + pending → refuse; apply nothing (Production pin fail-closed).
     blocked = subprocess.run(
         [sys.executable, "-m", "api.db", "--only", allowlist],
         cwd=ROOT,
@@ -316,11 +318,12 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
     finally:
         seed_check.close()
 
-    # Simulate pin STAGE strip: 0023 not in migrations dir → allowlist can apply.
-    mig_0023 = ROOT / "migrations" / "0023_appointment_documents.sql"
-    assert mig_0023.is_file()
-    parked = tmp_path / "0023_appointment_documents.sql"
-    mig_0023.rename(parked)
+    # Simulate pin STAGE strip: park every migration after 0022.
+    parked: list[tuple[Path, Path]] = []
+    for src in future_globs:
+        dest = tmp_path / src.name
+        src.rename(dest)
+        parked.append((src, dest))
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "api.db", "--only", allowlist],
@@ -333,6 +336,7 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
         assert proc.returncode == 0, proc.stderr
         assert "0022" in proc.stdout
         assert "0023" not in proc.stdout
+        assert "0024" not in proc.stdout
 
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
@@ -343,6 +347,7 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
             assert versions[-1] == "0022"
             assert len(versions) == 22  # EXPECTED_MIG_COUNT
             assert "0023" not in versions
+            assert "0024" not in versions
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sms_messages)").fetchall()}
             assert "live_eligible" in cols
             status_check = conn.execute(
@@ -352,5 +357,6 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
         finally:
             conn.close()
     finally:
-        parked.rename(mig_0023)
-        assert mig_0023.is_file()
+        for src, dest in parked:
+            dest.rename(src)
+            assert src.is_file()

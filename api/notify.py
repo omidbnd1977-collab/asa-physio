@@ -214,6 +214,41 @@ def alert_new_appointment(
         return None, False
 
 
+def alert_new_patient(
+    *,
+    full_name: str,
+    public_id: str,
+    patient_id: int,
+    patient_phone: str = "",
+) -> tuple[int | None, bool]:
+    """One SMS to the clinic manager about a new portal registration.
+
+    Kind ``admin_patient_registered`` only. Destination is ADMIN_NOTIFICATION_PHONE.
+    Body has full name + tracking code; never phone, national id, or medical data.
+    Never raises — SMS failures must not undo registration.
+    """
+    try:
+        admin = _admin_phone()
+        if not admin:
+            warn("notify.admin_phone_missing", kind="admin_patient_registered")
+            return None, False
+        patient = sms.normalize_mobile(patient_phone)
+        if patient and admin == patient:
+            warn("notify.admin_phone_is_patient", kind="admin_patient_registered")
+            return None, False
+
+        body = sms.body_admin_patient_registered(full_name, public_id)
+        mid = sms.ensure_admin_patient_registered(admin, body, patient_id)
+        return mid, sms.deliver(mid)
+    except Exception as exc:  # noqa: BLE001 — registration must survive notify failures
+        warn(
+            "notify.admin_patient_registered_failed",
+            exc_type=type(exc).__name__,
+            patient_id=patient_id,
+        )
+        return None, False
+
+
 def retry_pending(limit: int = 20) -> dict[str, int]:
     rows = repo.select(
         SYSTEM,
