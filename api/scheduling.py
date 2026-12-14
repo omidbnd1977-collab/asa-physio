@@ -92,6 +92,24 @@ def closed_days_map() -> dict[str, str]:
     return closed
 
 
+def patient_day_bookable(slot_date: str, *, closed: bool | None = None) -> bool:
+    """True when a patient can still pick at least one free, non-lead-blocked slot."""
+    if closed is None:
+        closed = is_closed_day(slot_date)
+    if closed:
+        return False
+    now = now_tehran()
+    taken = taken_map(slot_date)
+    lead = dt.timedelta(minutes=MIN_LEAD_MIN)
+    for t in SLOTS:
+        free = CABINS - taken.get(t, 0)
+        if free <= 0:
+            continue
+        if slot_datetime(slot_date, t) - now >= lead:
+            return True
+    return False
+
+
 def open_days() -> list[dict[str, str | bool]]:
     """The dates a patient may pick, starting today (Tehran)."""
     today = now_tehran().date()
@@ -100,20 +118,25 @@ def open_days() -> list[dict[str, str | bool]]:
     for i in range(BOOKING_HORIZON_DAYS):
         d = today + dt.timedelta(days=i)
         iso = d.isoformat()
+        is_closed = iso in closed
         out.append(
             {
                 "date": iso,
                 "jalali": to_jalali_str(d),
                 "label": to_jalali_long(d),
                 "is_today": i == 0,
-                "closed": iso in closed,
+                "closed": is_closed,
                 "closed_reason": closed.get(iso, ""),
+                # Prefer this over ``!closed`` when auto-selecting a day in the portal.
+                "bookable": patient_day_bookable(iso, closed=is_closed),
             }
         )
     return out
 
 
 def validate_slot(slot_date: str, slot_time: str) -> dt.datetime:
+    from .logging_ import warn
+
     if slot_time not in SLOTS:
         raise BadRequest(
             "ساعت انتخابی خارج از ساعات کاری کلینیک است (۱۶:۰۰ تا ۲۲:۰۰).",
@@ -123,7 +146,8 @@ def validate_slot(slot_date: str, slot_time: str) -> dt.datetime:
         d = dt.date.fromisoformat(slot_date)
     except ValueError as exc:
         raise BadRequest("تاریخ انتخابی معتبر نیست.", fields={"slot_date": "نامعتبر"}) from exc
-    today = now_tehran().date()
+    now = now_tehran()
+    today = now.date()
     if d < today:
         raise BadRequest("نمی‌توان برای گذشته نوبت گرفت.", fields={"slot_date": "گذشته"})
     if (d - today).days >= BOOKING_HORIZON_DAYS:
@@ -137,13 +161,35 @@ def validate_slot(slot_date: str, slot_time: str) -> dt.datetime:
             code="day_closed",
         )
     when = slot_datetime(slot_date, slot_time)
-    if when - now_tehran() < dt.timedelta(minutes=MIN_LEAD_MIN):
+    delta = when - now
+    delta_min = round(delta.total_seconds() / 60.0, 3)
+    # Past wall-clock times on *today* used to fall through to the lead-time
+    # branch (negative delta is always < 60min) and show the wrong message.
+    if when < now:
+        warn(
+            "scheduling.slot_past",
+            slot_date=slot_date,
+            slot_time=slot_time,
+            now_tehran=now.isoformat(),
+            delta_min=delta_min,
+        )
+        raise BadRequest(
+            "نمی‌توان برای گذشته نوبت گرفت.",
+            fields={"slot_time": "گذشته"},
+        )
+    if delta < dt.timedelta(minutes=MIN_LEAD_MIN):
+        warn(
+            "scheduling.slot_too_soon",
+            slot_date=slot_date,
+            slot_time=slot_time,
+            now_tehran=now.isoformat(),
+            delta_min=delta_min,
+        )
         raise BadRequest(
             "این ساعت خیلی نزدیک است. لطفاً ساعت دیرتری انتخاب کنید یا تلفنی تماس بگیرید.",
             fields={"slot_time": "دیر است"},
         )
     return when
-
 
 def is_closed_day(slot_date: str) -> bool:
     """Return whether the clinic is closed on this Gregorian ISO date.
@@ -182,19 +228,22 @@ def day_grid(slot_date: str, *, for_patient: bool = True) -> dict[str, object]:
     closed = slot_date in closures
     closed_reason = closures.get(slot_date, "")
     rows = []
+    lead = dt.timedelta(minutes=MIN_LEAD_MIN)
     for t in SLOTS:
         used = taken.get(t, 0)
         free = CABINS - used
         when = slot_datetime(slot_date, t)
-        too_soon = for_patient and (when - now) < dt.timedelta(minutes=MIN_LEAD_MIN)
+        is_past = when < now
+        too_soon = for_patient and (not is_past) and (when - now) < lead
         rows.append(
             {
                 "time": t,
                 "free": free,
                 "capacity": CABINS,
                 "full": free <= 0,
-                "past": too_soon,
-                "disabled": closed or free <= 0 or too_soon,
+                "past": is_past,
+                "too_soon": too_soon,
+                "disabled": closed or free <= 0 or is_past or too_soon,
             }
         )
     return {
