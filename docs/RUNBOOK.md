@@ -87,11 +87,11 @@ ops/deploy.sh staging
 
 | کار | دستور |
 |---|---|
-| انتشار Production (RC-3) | **فقط** مسیر پین: استخراج bundle → pre-rc3-live snapshot (schema 22 یا 23) → git archive/stage (تا 0023 + visit_docs) → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
+| انتشار Production (RC-4) | **فقط** مسیر پین: استخراج bundle → pre-rc3-live snapshot (schema 23 یا 24) → git archive/stage (تا 0024 + admin_patient_registered) → **ruff+pytest در stage** → install به چهار مسیر زنده → migrate → `systemctl restart` — بدون checkout/reset؛ جزئیات در `docs/ROLLBACK.md` |
 | انتشار عمومی Production | **غیرمجاز برای این RC:** `make deploy ENV=production` و `ops/deploy.sh production` را روی Production اجرا نکنید |
 | انتشار staging/drill | `make deploy ENV=staging` یا `ops/deploy.sh drill` |
 | Deploy خودکار Staging (CI) | بعد از سبز شدن job `check` روی push به `main`، job `deploy to staging` با SSH واقعی فقط به `/srv/asa-staging` می‌رود |
-| بازگشت به نسخه‌ی قبل | از باندل: `APP_REPO=… GUARDS_PY=$PIN_BUNDLE_DIR/production_pin_guards.py bash $PIN_BUNDLE_DIR/rollback.sh <id>` — نه `ops/rollback.sh` داخل APP_REPO؛ `EXPECTED_SCHEMA` برابر marker همان release (۲۲ برای pre-rc3-live، ۲۳ برای release RC-3)؛ Production با systemctl |
+| بازگشت به نسخه‌ی قبل | از باندل: `APP_REPO=… GUARDS_PY=$PIN_BUNDLE_DIR/production_pin_guards.py bash $PIN_BUNDLE_DIR/rollback.sh <id>` — نه `ops/rollback.sh` داخل APP_REPO؛ `EXPECTED_SCHEMA` برابر marker همان release (۲۳ برای pre-rc3-live پس از RC-3، ۲۴ برای release RC-4)؛ Production با systemctl |
 | پشتیبان‌گیری | `make backup` (باندل DB+uploads در `data/backups/asa-<stamp>/`) |
 | بازیابی آزمایشی | `ops/restore.sh data/backups/asa-<stamp>` |
 | Promote روی Production | **اول توقف دستی سرویس** → بررسی restore آزمایشی → `--promote` → بررسی → **راه‌اندازی دستی سرویس**. Promote روی DB در حال استفاده ممنوع است؛ اسکریپت‌ها stop/start نمی‌کنند. |
@@ -135,7 +135,7 @@ Production معادل همان مسیرها روی `127.0.0.1:8080` است. Depl
    REQUIRE_BUNDLE_GUARDS=1 \
      bash /opt/asa-physio-pin-bundle/rollback.sh <id>
    ```
-   معمولاً `pre-rc3-live-…` با `SCHEMA_MIGRATIONS=22`، یا release RC-3 با `EXPECTED_SCHEMA=23`. به APP_SHA قدیمی RC-1 برنگردید مگر با اثبات سازگاری یا restore DB تأییدشده.
+   معمولاً `pre-rc3-live-…` با `SCHEMA_MIGRATIONS=23`، یا release RC-4 با `EXPECTED_SCHEMA=24`. به APP_SHA قدیمی RC-1 برنگردید مگر با اثبات سازگاری یا restore DB تأییدشده.
 
 ## وقتی درخواست نوبتی به کلینیک نرسید
 

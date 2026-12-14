@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Pinned Production deploy for ASA Physio RC-3 (visit-documents + SMS line through 0023).
+# Pinned Production deploy for ASA Physio RC-4 (admin_patient_registered + migration 0024).
+# Previous RC-3 pin (APP_SHA 1bc68c8… / allowlist through 0023 / EXPECTED_MIG_COUNT=23) is
+# unchanged on Production until this SCRIPT_SHA bundle is explicitly extracted and deployed.
 #
 # Designed to run from an *external* pin bundle (extracted from SCRIPT_SOURCE_SHA)
 # against APP_REPO (/opt/asa-physio). systemd runs uvicorn from WorkingDirectory=APP_REPO,
@@ -7,14 +9,15 @@
 #
 # Does NOT: git fetch/pull/checkout/reset/clean, prune old releases/backups, or restore DB.
 # Does NOT require HEAD==APP_SHA or a clean worktree.
+# Does NOT rewrite live SMS allowlist / NOTIFY / REMINDER unit settings.
 #
 # Phase order (fail closed; live files unchanged until stage tests pass):
 #   1) preflight + SMS proof + DB backup
 #   2) snapshot live api/migrations/public/build_static.py → releases/pre-rc3-live-…
 #      with SCHEMA_MIGRATIONS=<live PRE_MIG>, HEAD, dirty markers (no live mutate)
-#   3) git archive APP_SHA → stage; build static; checksum migrations 0018…0023
+#   3) git archive APP_SHA → stage; build static; checksum migrations 0018…0024
 #   4) ruff + pytest INSIDE stage (before any live replace)
-#   5) snapshot stage → releases/<rc3-id>/ (SCHEMA_MIGRATIONS=23)
+#   5) snapshot stage → releases/<rc4-id>/ (SCHEMA_MIGRATIONS=24)
 #   6) preserve live extras explicitly; install stage → live; verify-live-install
 #   7) migrate allowlist; systemctl restart; readyz/healthz/booking
 #   8) any post-install failure → code rollback to pre-rc3-live snapshot (no DB restore)
@@ -26,22 +29,24 @@
 #   bash /opt/asa-physio-pin-bundle/deploy_production_pin.sh
 set -euo pipefail
 
-REQUIRED_SHA="1bc68c85922835440ac99b30513da96636bceab0"
+REQUIRED_SHA="84ccf9d12df401403ad4ab3ab27cf00731ec9a0e"
 ENVNAME="production"
-ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"
-EXPECTED_MIG_COUNT=23
+ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023,0024"
+EXPECTED_MIG_COUNT=24
 MIG_0018="migrations/0018_patient_sms_consent.sql"
 MIG_0019="migrations/0019_sms_inbound_provider_msg_id.sql"
 MIG_0020="migrations/0020_sms_live_eligible.sql"
 MIG_0021="migrations/0021_sms_admin_live_unique.sql"
 MIG_0022="migrations/0022_sms_uncertain_idempotent_cost.sql"
 MIG_0023="migrations/0023_appointment_documents.sql"
+MIG_0024="migrations/0024_sms_admin_patient_registered.sql"
 CHECKSUM_0018="2e030029c07abf5f213548ce042b39c03a16f2408ff117d86cd65db5079e13af"
 CHECKSUM_0019="61f27dca2286925f7694adb8ddf372c3e2d64b6e619220b02596219ce8303474"
 CHECKSUM_0020="1525aeaa8d09d7a15737e617a078c367fc5260b2ddaca5c0c854e8ff8d0c2e50"
 CHECKSUM_0021="91d5ae55cbeef2cb132a33f2271586961f73091a5343f03f6f61b3be770275bf"
 CHECKSUM_0022="1709cc31d1c2c4e4db355482f747218fcb5331506a72f229d214ac957a050b46"
 CHECKSUM_0023="ccf86daebdd40014b4169e076f4dbc7b6550c02729c53b0c77e9fa152d3509f4"
+CHECKSUM_0024="23d64850acdb8ca57f39d56ce9e52fe8cd7a39701275d507845321b280a63cc7"
 SCRIPT_RELPATH="ops/deploy_production_pin.sh"
 GUARDS_RELPATH="ops/production_pin_guards.py"
 ROLLBACK_RELPATH="ops/rollback.sh"
@@ -50,8 +55,8 @@ INSTALL_DIRS=(api migrations public)
 INSTALL_FILES=(build_static.py)
 RC1_FORBIDDEN_SHA="39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 RC2_PREV_APP_SHA="7db56b68d74a330650bb1fad7c03dfccfaae2c16"
+RC3_PREV_APP_SHA="1bc68c85922835440ac99b30513da96636bceab0"
 RSYNC_EXCLUDES=(--exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --exclude '.pytest_cache/')
-
 die() { echo "✘ $*" >&2; exit 1; }
 log() { echo "▸ $*"; }
 
@@ -193,9 +198,9 @@ PRE_APPTS="$(count_sql "$DB_PATH" appointments)"
 PRE_TREATMENT_SESSIONS="$(count_sql "$DB_PATH" treatment_sessions)"
 PRE_MIG="$(count_sql "$DB_PATH" schema_migrations)"
 echo "   patients=${PRE_PATIENTS} appointments=${PRE_APPTS} treatment_sessions=${PRE_TREATMENT_SESSIONS} schema_migrations=${PRE_MIG}"
-# RC-3 requires SMS catch-up already done (schema 22) or visit-docs already applied (23).
-[[ "$PRE_MIG" == "22" || "$PRE_MIG" == "23" ]] || die \
-  "unexpected schema_migrations count before migrate: ${PRE_MIG} (RC-3 requires 22 or 23)"
+# RC-4 expects RC-3 already live (schema 23) or this pin already applied (24).
+[[ "$PRE_MIG" == "23" || "$PRE_MIG" == "24" ]] || die \
+  "unexpected schema_migrations count before migrate: ${PRE_MIG} (RC-4 requires 23 or 24)"
 
 log "backup (new bundle format: asa-<stamp>/ with OK + manifest)"
 BACKUP_KEEP=0 ops/backup.sh
@@ -352,12 +357,19 @@ log "build static inside stage"
 ) || die "staged static build failed — live untouched"
 
 [[ -f "$STAGE/$MIG_0018" && -f "$STAGE/$MIG_0019" && -f "$STAGE/$MIG_0020" \
-   && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" && -f "$STAGE/$MIG_0023" ]] \
+   && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" && -f "$STAGE/$MIG_0023" \
+   && -f "$STAGE/$MIG_0024" ]] \
   || die "pinned migration files missing from staged APP_SHA tree"
 [[ -f "$STAGE/api/visit_docs.py" ]] || die "visit_docs.py missing from staged APP_SHA tree"
+grep -q "admin_patient_registered" "$STAGE/api/sms.py" \
+  || die "admin_patient_registered missing from staged api/sms.py"
 case ",${ALLOWED_MIG_VERSIONS}," in
   *,0023,*) ;;
-  *) die "RC-3 pin must allowlist migration 0023" ;;
+  *) die "RC-4 pin must allowlist migration 0023" ;;
+esac
+case ",${ALLOWED_MIG_VERSIONS}," in
+  *,0024,*) ;;
+  *) die "RC-4 pin must allowlist migration 0024" ;;
 esac
 [[ "$(sha_file "$STAGE/$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$STAGE/$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
@@ -365,6 +377,7 @@ esac
 [[ "$(sha_file "$STAGE/$MIG_0021")" == "$CHECKSUM_0021" ]] || die "checksum mismatch: $MIG_0021"
 [[ "$(sha_file "$STAGE/$MIG_0022")" == "$CHECKSUM_0022" ]] || die "checksum mismatch: $MIG_0022"
 [[ "$(sha_file "$STAGE/$MIG_0023")" == "$CHECKSUM_0023" ]] || die "checksum mismatch: $MIG_0023"
+[[ "$(sha_file "$STAGE/$MIG_0024")" == "$CHECKSUM_0024" ]] || die "checksum mismatch: $MIG_0024"
 [[ -d "$STAGE/public" && -n "$(ls -A "$STAGE/public" 2>/dev/null || true)" ]] \
   || die "staged public/ missing or empty after build"
 
@@ -390,8 +403,8 @@ log "stage checks: ruff + pytest (live paths not replaced yet)"
       python3 -m pytest -q
 ) || die "stage ruff/pytest failed — aborting before live install"
 
-# --- 5) Immutable RC-3 release snapshot from stage ---
-log "snapshot immutable RC-3 release $REL"
+# --- 5) Immutable RC-4 release snapshot from stage ---
+log "snapshot immutable RC-4 release $REL"
 mkdir -p "$RELDIR"
 rsync -a "${RSYNC_EXCLUDES[@]}" \
   "$STAGE/api" "$STAGE/migrations" "$STAGE/public" \
@@ -404,7 +417,7 @@ python3 "$GUARDS_PY" verify-release "$RELDIR" \
 python3 "$GUARDS_PY" assert-rollback-release "$RELDIR" \
   --expected-schema "$EXPECTED_MIG_COUNT" \
   --forbid-git-sha "$RC1_FORBIDDEN_SHA" \
-  || die "release failed schema-23 rollback eligibility check"
+  || die "release failed schema-24 rollback eligibility check"
 
 # --- 6) Preserve live + explicit extras, then install ---
 log "preserve live install paths → ${PRESERVE}"
@@ -527,12 +540,14 @@ fi
 cleanup_stage
 trap - EXIT
 
-echo "✔ pinned production deploy ok (RC-3)"
+echo "✔ pinned production deploy ok (RC-4)"
 echo "   recorded_head=${HEAD_SHA}"
 echo "   recorded_dirty_status=${DIRTY_STATUS}"
 echo "   recorded_service_state=${SERVICE_STATE}"
 echo "   app_sha=${REQUIRED_SHA}"
 echo "   script_sha=${SCRIPT_SOURCE_SHA}"
+echo "   previous_rc3_app_sha=${RC3_PREV_APP_SHA}"
+echo "   previous_rc2_app_sha=${RC2_PREV_APP_SHA}"
 echo "   schema_migrations=${POST_MIG}"
 echo "   backup=${BACKUP}"
 echo "   release=${REL}"
@@ -542,4 +557,5 @@ echo "   installed_paths=api/,migrations/,public/,build_static.py"
 echo "   stage_tests=ruff+pytest (before live install)"
 echo "   post_install_checks=migrate counts + systemctl restart + wait-live-health(40×0.5s, booking)"
 echo "   note: live SMS/notify/reminder unchanged (SMS_PROVIDER=smsir, REMINDER_BACKGROUND=1, NOTIFY_PROVIDER=proven live); migrate child only used webhook/webhook/0 overlays"
+echo "   note: SMS_IR_ALLOWED_KINDS not rewritten — admin_patient_registered stays logged until ENV approval"
 echo "   note: code rollback target is schema-${SAFE_ROLLBACK_SCHEMA} snapshot ${SAFE_ROLLBACK_TARGET}"

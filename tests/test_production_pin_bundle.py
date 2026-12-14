@@ -1,4 +1,4 @@
-"""Local checks for separating APP_SHA tree from SCRIPT_SHA deploy tooling (RC-3).
+"""Local checks for separating APP_SHA tree from SCRIPT_SHA deploy tooling (RC-4).
 
 Pin deploy stages ``git archive APP_SHA`` (no ``.git``) then runs pytest inside
 the stage. Those runs must still verify real git objects: the deploy script sets
@@ -16,11 +16,12 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-# Application pin: visit-docs + migrations through 0023 + SMS line guard.
+# Application pin: admin_patient_registered + migrations through 0024 on RC-3 base.
 # Stage overrides via GIT_SHA when present (see ``_resolved_app_sha``).
-APP_SHA = "1bc68c85922835440ac99b30513da96636bceab0"
+APP_SHA = "84ccf9d12df401403ad4ab3ab27cf00731ec9a0e"
 RC1_APP_SHA = "39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635"
 RC2_PREV_APP_SHA = "7db56b68d74a330650bb1fad7c03dfccfaae2c16"
+RC3_PREV_APP_SHA = "1bc68c85922835440ac99b30513da96636bceab0"
 SCRIPT_PATH = "ops/deploy_production_pin.sh"
 EXTRACT_PATH = "ops/extract_production_pin_bundle.sh"
 GUARDS_PATH = "ops/production_pin_guards.py"
@@ -44,6 +45,9 @@ PINNED_CHECKSUMS = {
     ),
     "migrations/0023_appointment_documents.sql": (
         "ccf86daebdd40014b4169e076f4dbc7b6550c02729c53b0c77e9fa152d3509f4"
+    ),
+    "migrations/0024_sms_admin_patient_registered.sql": (
+        "23d64850acdb8ca57f39d56ce9e52fe8cd7a39701275d507845321b280a63cc7"
     ),
 }
 
@@ -139,36 +143,42 @@ def script_sha(app_sha: str) -> str:
     return head
 
 
-def test_app_pin_commit_exists_and_has_rc3_migrations_and_visit_docs(app_sha: str):
+def test_app_pin_commit_exists_and_has_rc4_migrations_and_admin_reg(app_sha: str):
     assert _git("cat-file", "-t", app_sha) == "commit"
     for rel in PINNED_CHECKSUMS:
         body = _git_bytes("show", f"{app_sha}:{rel}")
         assert body.startswith(b"--")
-    # RC-3 app pin must ship visit-documents migration + module.
+    # RC-4 app pin must ship visit-documents + admin registration migration + module.
     assert _git_ok("cat-file", "-e", f"{app_sha}:migrations/0023_appointment_documents.sql")
+    assert _git_ok("cat-file", "-e", f"{app_sha}:migrations/0024_sms_admin_patient_registered.sql")
     assert _git_ok("cat-file", "-e", f"{app_sha}:api/visit_docs.py")
+    sms_py = _git_bytes("show", f"{app_sha}:api/sms.py").decode()
+    assert "admin_patient_registered" in sms_py
     # Historical pins remain ancestors (rollback docs reference them).
     assert _git_ok("merge-base", "--is-ancestor", RC1_APP_SHA, app_sha)
     assert _git_ok("merge-base", "--is-ancestor", RC2_PREV_APP_SHA, app_sha)
+    assert _git_ok("merge-base", "--is-ancestor", RC3_PREV_APP_SHA, app_sha)
 
 
 def test_script_sha_tooling_differs_from_app_tree_pin_constants(script_sha: str, app_sha: str):
     """SCRIPT_SHA pin bytes install APP_SHA; APP tree may still carry a prior REQUIRED_SHA."""
     app_script = _git_bytes("show", f"{app_sha}:{SCRIPT_PATH}").decode()
     script_tooling = _git_bytes("show", f"{script_sha}:{SCRIPT_PATH}").decode()
-    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in script_tooling
-    assert "EXPECTED_MIG_COUNT=23" in script_tooling
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023,0024"' in script_tooling
+    assert "EXPECTED_MIG_COUNT=24" in script_tooling
     assert f'REQUIRED_SHA="{app_sha}"' in script_tooling
     assert "wait-live-health" in script_tooling
     assert '--expected-migrations "$EXPECTED_MIG_COUNT"' in script_tooling
     assert "api/visit_docs.py" in script_tooling
     assert "assert-appointment-documents" in script_tooling
+    assert "admin_patient_registered" in script_tooling
     assert "-u SMS_SENDER" in script_tooling
     assert "PIN_GIT_DIR=" in script_tooling
     # Application commit is an ancestor of the pin bump: its in-tree deploy script
-    # still names the previous REQUIRED_SHA until the SCRIPT_SHA pin commit updates it.
+    # still names the previous RC-3 REQUIRED_SHA until the SCRIPT_SHA pin commit updates it.
     if script_sha != app_sha:
         assert f'REQUIRED_SHA="{app_sha}"' not in app_script
+        assert f'REQUIRED_SHA="{RC3_PREV_APP_SHA}"' in app_script
         assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in app_script
         assert "EXPECTED_MIG_COUNT=23" in app_script
 
@@ -254,6 +264,7 @@ def test_deploy_script_checksum_constants_match_app_sha_files(script_sha: str):
         "CHECKSUM_0021": PINNED_CHECKSUMS["migrations/0021_sms_admin_live_unique.sql"],
         "CHECKSUM_0022": PINNED_CHECKSUMS["migrations/0022_sms_uncertain_idempotent_cost.sql"],
         "CHECKSUM_0023": PINNED_CHECKSUMS["migrations/0023_appointment_documents.sql"],
+        "CHECKSUM_0024": PINNED_CHECKSUMS["migrations/0024_sms_admin_patient_registered.sql"],
     }
     for key, digest in mapping.items():
         assert f'{key}="{digest}"' in text

@@ -155,8 +155,8 @@ def test_settings_import_accepts_webhook_overrides_with_telegram_in_parent_value
 def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     """End-to-end: api.db --only with safe overlays boots Settings despite telegram parent env.
 
-    Seed stops at 0017 so 0018..0023 are pending. The good path allowlists RC-3
-    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0023.
+    Seed stops at 0017 so 0018..0024 are pending. The good path allowlists RC-4
+    versions; Production pin documents ALLOWED_MIG_VERSIONS=0018..0024.
     """
     db_path = tmp_path / "mig.db"
     # Seed through 0017 so 0018+ are pending for the --only allowlist exercise.
@@ -254,17 +254,17 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
     assert "outside allowlist" in blocked_out
     assert "0023" in blocked_out
 
-    # RC-3 Production allowlist is 0018…0023. With 0024+ in the tree, stage must
+    # RC-4 Production allowlist is 0018…0024. With 0025+ in the tree, stage must
     # strip those futures (same fail-closed rule) before the pin allowlist applies.
-    future_after_rc3 = sorted((ROOT / "migrations").glob("002[4-9]_*.sql"))
+    future_after_rc4 = sorted((ROOT / "migrations").glob("002[5-9]_*.sql"))
     parked: list[tuple[Path, Path]] = []
-    for src in future_after_rc3:
+    for src in future_after_rc4:
         dest = tmp_path / src.name
         src.rename(dest)
         parked.append((src, dest))
     try:
         good = subprocess.run(
-            [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022,0023"],
+            [PYTHON, "-m", "api.db", "--only", "0018,0019,0020,0021,0022,0023,0024"],
             cwd=ROOT,
             env=seed_env,
             capture_output=True,
@@ -279,7 +279,8 @@ def test_api_db_only_migrate_with_safe_env_despite_telegram(tmp_path: Path):
         assert "0021" in out
         assert "0022" in out
         assert "0023" in out
-        assert "0024" not in out
+        assert "0024" in out
+        assert "0025" not in out
     finally:
         for src, dest in parked:
             dest.rename(src)
@@ -296,16 +297,19 @@ def test_deploy_script_keeps_backup_and_sms_guards_and_safe_migrate():
     assert "assert-sms" in text
     assert "live-service SMS/notify/reminder policy" in text
     assert "assert-backup-counts" in text
-    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in text
-    assert "EXPECTED_MIG_COUNT=23" in text
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023,0024"' in text
+    assert "EXPECTED_MIG_COUNT=24" in text
     assert "wait-live-health" in text
     assert '--expected-migrations "$EXPECTED_MIG_COUNT"' in text
-    # RC-3 pin must keep 0023 + visit_docs in STAGE and allowlist it.
+    # RC-4 pin must keep 0023/0024 + visit_docs + admin registration in STAGE.
     assert "0023_appointment_documents.sql" in text
+    assert "0024_sms_admin_patient_registered.sql" in text
     assert "visit_docs.py missing from staged APP_SHA tree" in text
-    assert "RC-3 pin must allowlist migration 0023" in text
+    assert "admin_patient_registered missing from staged api/sms.py" in text
+    assert "RC-4 pin must allowlist migration 0023" in text
+    assert "RC-4 pin must allowlist migration 0024" in text
     assert "stripping 0023_appointment_documents.sql from STAGE" not in text
-    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023"' in text
+    assert 'ALLOWED_MIG_VERSIONS="0018,0019,0020,0021,0022,0023,0024"' in text
     assert "patients count changed" in text
     assert "appointments count changed" in text
     assert "treatment_sessions count changed" in text

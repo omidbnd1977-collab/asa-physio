@@ -227,12 +227,12 @@ def test_assert_appointment_documents_missing_column(tmp_path: Path):
     assert omit in cli.stderr
 
 
-def test_deploy_requires_live_schema_22_or_23_for_initial_snapshot():
+def test_deploy_requires_live_schema_23_or_24_for_initial_snapshot():
     text = DEPLOY_SH.read_text(encoding="utf-8")
-    assert '[[ "$PRE_MIG" == "22" || "$PRE_MIG" == "23" ]]' in text
-    assert "RC-3 requires 22 or 23" in text
+    assert '[[ "$PRE_MIG" == "23" || "$PRE_MIG" == "24" ]]' in text
+    assert "RC-4 requires 23 or 24" in text
     assert 'SAFE_ROLLBACK_SCHEMA="$PRE_MIG"' in text
-    assert "EXPECTED_MIG_COUNT=23" in text
+    assert "EXPECTED_MIG_COUNT=24" in text
 
 
 def test_stage_failure_leaves_simulated_live_untouched(tmp_path: Path):

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Layer 05 — code-only rollback into the live WorkingDirectory.
 #
-# Pin-bundle (Production RC-3) — prefer this form so APP_REPO tooling is never used:
-#   ENVNAME=production EXPECTED_SCHEMA=23 \
+# Pin-bundle (Production RC-4) — prefer this form so APP_REPO tooling is never used:
+#   ENVNAME=production EXPECTED_SCHEMA=24 \
 #   APP_REPO=/opt/asa-physio \
 #   GUARDS_PY=/opt/asa-physio-pin-bundle/production_pin_guards.py \
 #     bash /opt/asa-physio-pin-bundle/rollback.sh <release-id>
@@ -11,8 +11,9 @@
 #   ENVNAME=staging ops/rollback.sh [<release>]
 #
 # Production restart: systemctl restart asa-physio (not ops/serve.sh).
-# Never restores the database. After RC-3, SCHEMA_MIGRATIONS must match EXPECTED_SCHEMA
-# (23 for RC-3 releases, or 22 for pre-rc3-live snapshots) unless FORCE_INCOMPATIBLE_ROLLBACK=YES.
+# Never restores the database. SCHEMA_MIGRATIONS must match EXPECTED_SCHEMA
+# (24 for RC-4 releases, 23 for RC-3 / pre-rc4 live snapshots, or 22 for older
+# pre-rc3-live snapshots) unless FORCE_INCOMPATIBLE_ROLLBACK=YES.
 set -euo pipefail
 
 die() { echo "✘ $*" >&2; exit 1; }
