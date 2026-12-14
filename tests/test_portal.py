@@ -1005,6 +1005,149 @@ class TestSlots:
 
 
 # ======================================================================
+# Slot date / lead-time regressions (portal book path)
+# ======================================================================
+class TestSlotDateLeadRegression:
+    """Guards the RCA fix: past vs lead messages, bookable default day, date-on-slot POST."""
+
+    def test_open_days_exposes_bookable_and_skips_exhausted_today(self, client, patient, monkeypatch):
+        from api.jalali import TEHRAN
+
+        # After the last slot's lead window, today has no patient-bookable times.
+        fixed = dt.datetime(2026, 12, 14, 19, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        days = client.get("/api/portal/days").json()["days"]
+        assert days[0]["date"] == "2026-12-14"
+        assert days[0]["closed"] is False
+        assert days[0]["bookable"] is False
+        first_bookable = next(d for d in days if d["bookable"])
+        assert first_bookable["date"] == "2026-12-15"
+        assert first_bookable["is_today"] is False
+
+    def test_tomorrow_slots_pass_validate_slot_at_1630_tehran(self, client, patient, monkeypatch):
+        from api.errors import BadRequest
+        from api.jalali import TEHRAN
+        from api.scheduling import SLOTS, validate_slot
+
+        fixed = dt.datetime(2026, 12, 14, 16, 30, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        days = client.get("/api/portal/days").json()["days"]
+        tomorrow = days[1]["date"]
+        assert tomorrow == "2026-12-15"
+        assert days[1]["bookable"] is True
+        for slot_time in SLOTS:
+            try:
+                validate_slot(tomorrow, slot_time)
+            except BadRequest as exc:
+                raise AssertionError(f"{slot_time}: {exc.message}") from exc
+
+    def test_booking_days1_date_succeeds_like_sel_date_tomorrow(self, client, patient, monkeypatch):
+        """POST uses the same ISO string /days returns for tomorrow (FE SEL_DATE source)."""
+        from api.jalali import TEHRAN
+
+        fixed = dt.datetime(2026, 12, 14, 16, 30, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        days = client.get("/api/portal/days").json()["days"]
+        slot_date = days[1]["date"]
+        r = client.post(
+            "/api/portal/appointments",
+            json={"slot_date": slot_date, "slot_time": "17:30"},
+        )
+        assert r.status_code == 201, r.text
+
+    def test_past_wall_clock_message_is_not_too_soon(self, client, patient, monkeypatch):
+        from api.jalali import TEHRAN
+
+        fixed = dt.datetime(2026, 12, 14, 19, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        today = client.get("/api/portal/days").json()["days"][0]["date"]
+        r = client.post(
+            "/api/portal/appointments",
+            json={"slot_date": today, "slot_time": "16:00"},
+        )
+        assert r.status_code == 400
+        msg = r.json()["error"]["message"]
+        assert "گذشته" in msg
+        assert "نزدیک" not in msg
+
+    def test_lead_window_still_says_too_soon(self, client, patient, monkeypatch):
+        from api.jalali import TEHRAN
+
+        # 17:30 starts in 45 minutes → inside 60-minute lead, but not past.
+        fixed = dt.datetime(2026, 12, 14, 16, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        today = "2026-12-14"
+        r = client.post(
+            "/api/portal/appointments",
+            json={"slot_date": today, "slot_time": "17:30"},
+        )
+        assert r.status_code == 400
+        msg = r.json()["error"]["message"]
+        assert "نزدیک" in msg
+        assert "گذشته" not in msg
+
+    def test_lead_failure_logs_diagnostics_without_pii(self, client, patient, monkeypatch, caplog):
+        import logging
+
+        from api.jalali import TEHRAN
+
+        fixed = dt.datetime(2026, 12, 14, 16, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        with caplog.at_level(logging.WARNING, logger="app"):
+            client.post(
+                "/api/portal/appointments",
+                json={"slot_date": "2026-12-14", "slot_time": "17:30"},
+            )
+        hits = [rec for rec in caplog.records if "scheduling.slot_too_soon" in rec.getMessage()]
+        assert hits, caplog.records
+        extra = getattr(hits[0], "extra_fields", {}) or {}
+        assert extra.get("slot_date") == "2026-12-14"
+        assert extra.get("slot_time") == "17:30"
+        assert "now_tehran" in extra and "delta_min" in extra
+        blob = str(extra) + hits[0].getMessage()
+        assert "0912" not in blob
+        assert "national" not in blob.lower()
+        assert "full_name" not in blob
+
+    def test_day_grid_separates_past_and_too_soon_flags(self, client, patient, monkeypatch):
+        from api.jalali import TEHRAN
+
+        fixed = dt.datetime(2026, 12, 14, 16, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        g = client.get("/api/portal/slots?date=2026-12-14").json()
+        by_time = {s["time"]: s for s in g["slots"]}
+        assert by_time["16:00"]["past"] is True
+        assert by_time["16:00"]["too_soon"] is False
+        assert by_time["16:00"]["disabled"] is True
+        assert by_time["17:30"]["past"] is False
+        assert by_time["17:30"]["too_soon"] is True
+        assert by_time["17:30"]["disabled"] is True
+        assert by_time["19:00"]["past"] is False
+        assert by_time["19:00"]["too_soon"] is False
+        assert by_time["19:00"]["disabled"] is False
+
+    def test_stale_today_draft_would_see_unbookable_flag(self, client, patient, monkeypatch):
+        """Draft restore only keeps a day when ``bookable`` is true (see reserve JS)."""
+        from api.jalali import TEHRAN
+
+        fixed = dt.datetime(2026, 12, 14, 19, 45, tzinfo=TEHRAN)
+        monkeypatch.setattr("api.scheduling.now_tehran", lambda: fixed)
+        days = client.get("/api/portal/days").json()["days"]
+        today = days[0]
+        assert today["bookable"] is False
+        # A draft.date === today must not match DAYS.some(... d.bookable)
+        assert not any(d["date"] == today["date"] and d["bookable"] for d in days)
+
+    def test_reserve_page_js_binds_date_on_slots_and_uses_bookable(self, client, patient):
+        html = client.get("/booking/reserve").text
+        assert "firstBookable" in html
+        assert "d.bookable" in html
+        assert "b.dataset.date" in html
+        assert "picked.dataset.date" in html
+        assert "slotDate" in html
+
+
+# ======================================================================
 # Patient cancel (portal)
 # ======================================================================
 class TestPatientCancel:

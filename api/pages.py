@@ -635,7 +635,7 @@ RESERVE_BODY = """
   <div class="legend hidden" id="legend">
     <span><i></i>آزاد</span>
     <span><i class="l-on"></i>انتخاب شما</span>
-    <span><i class="l-full"></i>تکمیل / گذشته</span>
+    <span><i class="l-full"></i>تکمیل / گذشته / نزدیک</span>
   </div>
 
   <div class="field hidden" id="noteWrap" style="margin-top:20px">
@@ -837,16 +837,18 @@ async function loadDays(){
   setReserveStep(1);
   let draft=null;
   try{ draft=JSON.parse(sessionStorage.getItem(RESERVE_DRAFT)||'null'); }catch(_e){}
-  if(draft && draft.date && DAYS.some(d=>d.date===draft.date && !d.closed)){
+  if(draft && draft.date && DAYS.some(d=>d.date===draft.date && d.bookable)){
     await pickDay(draft.date);
     if(draft.time){
-      const btn=document.querySelector('.slot[data-time="'+draft.time+'"]:not([disabled])');
+      const btn=document.querySelector('.slot[data-time="'+draft.time+'"][data-date="'+draft.date+'"]:not([disabled])');
       if(btn) pickSlot(draft.time, btn);
     }
     if(draft.note && $('#note')) $('#note').value=draft.note;
   } else {
-    const firstOpen=DAYS.find(d=>!d.closed);
-    if(firstOpen) pickDay(firstOpen.date);
+    // Prefer the first day that still has a free, non-lead-blocked slot — not
+    // merely the first non-closed calendar day (today is often fully past).
+    const firstBookable=DAYS.find(d=>d.bookable);
+    if(firstBookable) pickDay(firstBookable.date);
     else {
       $('#gridHead').classList.add('hidden');
       $('#slotGrid').classList.add('hidden');
@@ -896,15 +898,19 @@ async function pickDay(date){
   if(!open.length){ $('#slotEmpty').classList.remove('hidden'); return; }
 
   const box=$('#slotGrid'); box.innerHTML='';
+  // Bind the grid's date onto every slot button so POST cannot drift from the
+  // day the patient actually clicked (SEL_DATE alone is not enough under races).
+  const gridDate=g.date||date;
   g.slots.forEach(s=>{
     const b=document.createElement('button');
     b.type='button';
     b.className='slot'+(s.free<=3&&!s.disabled?' low':'');
     b.disabled=s.disabled;
     b.dataset.time=s.time;
+    b.dataset.date=gridDate;
     const t=document.createElement('div'); t.className='t'; t.textContent=s.time;
     const c=document.createElement('div'); c.className='c';
-    c.textContent=s.full?'تکمیل':(s.past?'گذشته':faDigits(s.free)+' جای خالی');
+    c.textContent=s.full?'تکمیل':(s.past?'گذشته':(s.too_soon?'نزدیک':faDigits(s.free)+' جای خالی'));
     b.append(t,c);
     b.setAttribute('aria-label',s.time+' — '+c.textContent);
     if(!s.disabled) b.onclick=()=>pickSlot(s.time,b);
@@ -917,6 +923,7 @@ async function pickDay(date){
 
 function pickSlot(time,btn){
   SEL_TIME=time;
+  if(btn && btn.dataset && btn.dataset.date) SEL_DATE=btn.dataset.date;
   $$('.slot').forEach(b=>b.classList.toggle('on',b===btn));
   const day=DAYS.find(d=>d.date===SEL_DATE);
   $('#rDate').textContent=day?day.label:SEL_DATE;
@@ -942,13 +949,17 @@ document.addEventListener('click',async e=>{
   }
   const btn=e.target.closest&&e.target.closest('#bookBtn');
   if(!btn) return;
-  if(!SEL_DATE||!SEL_TIME){flash('ابتدا تاریخ و ساعت را انتخاب کنید.',true);return;}
+  const picked=document.querySelector('.slot.on');
+  const slotDate=(picked&&picked.dataset.date)||SEL_DATE;
+  const slotTime=(picked&&picked.dataset.time)||SEL_TIME;
+  if(!slotDate||!slotTime){flash('ابتدا تاریخ و ساعت را انتخاب کنید.',true);return;}
+  SEL_DATE=slotDate; SEL_TIME=slotTime;
   await withBtn(btn,'در حال ثبت نوبت…',async()=>{
     const r=await api('/api/portal/appointments',{method:'POST',body:{
-      slot_date:SEL_DATE, slot_time:SEL_TIME, note:$('#note').value.trim()}});
+      slot_date:slotDate, slot_time:slotTime, note:$('#note').value.trim()}});
     if(!r.ok){
       flash((r.error.message||'ثبت نشد.')+(r.error.trace_id?' (کد: '+r.error.trace_id+')':''),true);
-      if(r.error.code==='slot_full') pickDay(SEL_DATE);   // refresh the grid
+      if(r.error.code==='slot_full') pickDay(slotDate);   // refresh the grid
       return;
     }
     sessionStorage.removeItem('asa_booking_note');
