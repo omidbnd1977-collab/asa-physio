@@ -1034,7 +1034,9 @@ class TestSlots:
 class TestSlotDateLeadRegression:
     """Guards the RCA fix: past vs lead messages, bookable default day, date-on-slot POST."""
 
-    def test_open_days_exposes_bookable_and_skips_exhausted_today(self, client, patient, monkeypatch):
+    def test_open_days_exposes_bookable_and_skips_exhausted_today(
+        self, client, patient, monkeypatch
+    ):
         from api.jalali import TEHRAN
 
         # After the last slot's lead window, today has no patient-bookable times.

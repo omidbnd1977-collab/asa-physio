@@ -191,6 +191,7 @@ def validate_slot(slot_date: str, slot_time: str) -> dt.datetime:
         )
     return when
 
+
 def is_closed_day(slot_date: str) -> bool:
     """Return whether the clinic is closed on this Gregorian ISO date.
 
