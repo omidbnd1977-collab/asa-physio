@@ -204,12 +204,12 @@ class TestSmsIrKindAllowlist:
 
     @pytest.mark.parametrize("kind", sorted(sms.PATIENT_SMS_KINDS))
     def test_patient_kinds_use_smsir_when_allowlisted(self, monkeypatch, tmp_path, kind: str):
-        """Operational patient kinds hit Verify when explicitly allowlisted (HTTP mocked)."""
+        """Operational patient kinds use SMS.ir when explicitly allowlisted (HTTP mocked)."""
         monkeypatch.setattr(settings, "SMS_PROVIDER", "smsir")
         monkeypatch.setattr(
             settings,
             "SMS_IR_ALLOWED_KINDS",
-            "admin_appointment,booked,confirm_request,cancelled,rescheduled",
+            "admin_appointment,booked,confirm_request,cancelled,rescheduled,followup",
         )
         monkeypatch.setattr(settings, "SMS_API_KEY", "test-key-not-real")
         monkeypatch.setattr(settings, "SMS_SENDER", "3000000000")
@@ -237,7 +237,12 @@ class TestSmsIrKindAllowlist:
             appointment_id=aid,
         )
         assert ok is True and mid
-        assert calls == ["https://api.sms.ir/v1/send/verify"]
+        expected_url = (
+            "https://api.sms.ir/v1/send/verify"
+            if kind in sms.VERIFY_TEMPLATES
+            else "https://api.sms.ir/v1/send/bulk"
+        )
+        assert calls == [expected_url]
         row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid], limit=1)[0]
         assert row["provider"] == "smsir"
         assert row["kind"] == kind
@@ -246,7 +251,7 @@ class TestSmsIrKindAllowlist:
         monkeypatch.setattr(
             settings,
             "SMS_IR_ALLOWED_KINDS",
-            "booked,confirm_request,cancelled,rescheduled",
+            "booked,confirm_request,cancelled,rescheduled,followup",
         )
         assert sms.sms_ir_allowed_kinds() == sms.PATIENT_SMS_KINDS
         assert sms.kind_may_use_smsir("admin_appointment") is False

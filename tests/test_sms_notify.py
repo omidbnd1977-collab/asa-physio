@@ -1144,3 +1144,12 @@ class TestSmsIrVerifyTemplates:
         assert sunk["provider"] == "file"
         assert sunk["status"] == "logged"
         assert calls == []
+
+
+class TestFollowupSmsIrAllowlist:
+    def test_followup_requires_explicit_env_allowlist_and_is_hard_allowed(self, monkeypatch):
+        monkeypatch.setattr(settings, "SMS_IR_ALLOWED_KINDS", "")
+        assert sms.kind_may_use_smsir("followup") is False
+
+        monkeypatch.setattr(settings, "SMS_IR_ALLOWED_KINDS", "followup")
+        assert sms.kind_may_use_smsir("followup") is True
