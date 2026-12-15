@@ -185,13 +185,13 @@ VERIFY_TEMPLATES: dict[str, int] = {
 # Operational patient SMS kinds (confirm / remind / cancel / reschedule).
 # Live SMS.ir only when listed in SMS_IR_ALLOWED_KINDS ∩ SMSIR_HARD_ALLOWED_KINDS.
 PATIENT_SMS_KINDS: frozenset[str] = frozenset(
-    {"booked", "confirm_request", "cancelled", "rescheduled"}
+    {"booked", "confirm_request", "cancelled", "rescheduled", "followup"}
 )
 
 # Absolute ceiling for live SMS.ir (queue/deliver). ENV may only subset this set.
 # custom / registered / welcome_back / promo-like kinds are intentionally absent.
 SMSIR_HARD_ALLOWED_KINDS: frozenset[str] = frozenset(
-    {"admin_appointment", "booked", "confirm_request", "cancelled", "rescheduled"}
+    {"admin_appointment", "booked", "confirm_request", "cancelled", "rescheduled", "followup"}
 )
 
 # Legacy clinic-booking notify channel (notify._send_smsir). Not a queue kind;
