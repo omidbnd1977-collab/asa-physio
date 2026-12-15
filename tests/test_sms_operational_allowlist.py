@@ -12,7 +12,7 @@ from api.config import settings
 from api.jalali import now_tehran
 from api.policies import SYSTEM
 
-_OPS_ALLOW = "admin_appointment,booked,confirm_request,cancelled,rescheduled"
+_OPS_ALLOW = "admin_appointment,booked,confirm_request,cancelled,rescheduled,followup"
 
 
 def _verify_ok() -> httpx.Response:
@@ -112,8 +112,14 @@ class TestOperationalPatientQueueMock:
         )
         assert ok and mid
         assert len(calls) == 1
-        assert calls[0]["url"] == "https://api.sms.ir/v1/send/verify"
-        assert calls[0]["json"]["templateId"] == sms.VERIFY_TEMPLATES[kind]
+        if kind in sms.VERIFY_TEMPLATES:
+            assert calls[0]["url"] == "https://api.sms.ir/v1/send/verify"
+            assert calls[0]["json"]["templateId"] == sms.VERIFY_TEMPLATES[kind]
+        else:
+            assert kind == "followup"
+            assert calls[0]["url"] == "https://api.sms.ir/v1/send/bulk"
+            assert calls[0]["json"]["messageText"] == "body"
+            assert calls[0]["json"]["mobiles"] == ["09121112233"]
         row = repo.select(SYSTEM, "sms_messages", where="id = ?", params=[mid], limit=1)[0]
         assert row["provider"] == "smsir"
 
