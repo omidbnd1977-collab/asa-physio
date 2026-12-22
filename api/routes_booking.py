@@ -13,11 +13,22 @@ import httpx
 from fastapi import APIRouter, Body, File, Form, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
-from . import clinical, messages, metrics, patients, ratelimit, repo, scheduling, schemas, sms
+from . import (
+    clinical,
+    messages,
+    metrics,
+    patients,
+    ratelimit,
+    repo,
+    scheduling,
+    schemas,
+    sms,
+    visit_docs,
+)
 from .config import settings
 from .errors import AppError, BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge
 from .jalali import to_jalali_long, to_jalali_str
-from .logging_ import info
+from .logging_ import info, warn
 from .policies import SYSTEM
 
 router = APIRouter(prefix="/api/portal", tags=["portal"])
@@ -400,7 +411,13 @@ async def slots(request: Request, response: Response, date: str = "") -> Any:
 
 
 @router.post("/appointments", status_code=201)
-async def book(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+async def book(request: Request) -> dict[str, Any]:
+    """Book a slot. JSON (legacy) or multipart (slot + optional visit documents).
+
+    Documents attach to the new appointment only — patients.med_photo / mri_* are
+    never overwritten. If document persistence fails after allocate, the appointment
+    and staged files are rolled back so nothing half-created remains.
+    """
     p = patients.require(current_patient(request))
     if p.get("owner_id") is None:
         raise Conflict(
@@ -413,15 +430,81 @@ async def book(request: Request, payload: dict[str, Any] = Body(default={})) -> 
         86400,
         message="تعداد نوبت‌های امروز شما به حد مجاز رسیده است. لطفاً تماس بگیرید.",
     )
-    data = schemas.AppointmentIn.model_validate(payload)
-    appt = scheduling.allocate(
-        p["id"],
-        data.slot_date,
-        data.slot_time,
-        kind="first",
-        booked_by="patient",
-        note=data.note,
-    )
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    buffered: list[dict[str, Any]] = []
+    if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
+        form = await request.form()
+        payload = {
+            "slot_date": str(form.get("slot_date") or ""),
+            "slot_time": str(form.get("slot_time") or ""),
+            "note": str(form.get("note") or ""),
+            "mri_link": str(form.get("mri_link") or ""),
+        }
+        uploads: list[UploadFile] = []
+        if "multipart/form-data" in ctype:
+            for key in ("docs", "visit_docs", "med_photo"):
+                for item in form.getlist(key):
+                    if hasattr(item, "filename") and getattr(item, "filename", None):
+                        uploads.append(item)  # type: ignore[arg-type]
+            # Deduplicate identical UploadFile objects if the same key is listed twice.
+            seen_ids: set[int] = set()
+            unique_uploads: list[UploadFile] = []
+            for u in uploads:
+                if id(u) in seen_ids:
+                    continue
+                seen_ids.add(id(u))
+                unique_uploads.append(u)
+            buffered = visit_docs.validate_and_buffer_uploads(unique_uploads)
+        data = schemas.AppointmentIn.model_validate(payload)
+    else:
+        try:
+            raw_payload = await request.json()
+        except Exception as exc:  # noqa: BLE001 — treat bad JSON as empty/invalid body
+            raise BadRequest("بدنه درخواست معتبر نیست.") from exc
+        if not isinstance(raw_payload, dict):
+            raise BadRequest("بدنه درخواست معتبر نیست.")
+        data = schemas.AppointmentIn.model_validate(raw_payload)
+
+    appt: dict[str, Any] | None = None
+    docs: list[dict[str, Any]] = []
+    try:
+        appt = scheduling.allocate(
+            p["id"],
+            data.slot_date,
+            data.slot_time,
+            kind="first",
+            booked_by="patient",
+            note=data.note,
+        )
+        if buffered or data.mri_link:
+            try:
+                docs = visit_docs.attach_to_new_appointment(
+                    patient=p,
+                    appointment=appt,
+                    buffered=buffered,
+                    mri_link=data.mri_link,
+                )
+            except Exception as exc:
+                # Leave neither a booked row nor orphaned files.
+                stored = [b["tmp_name"] for b in buffered]
+                visit_docs.rollback_appointment(int(appt["id"]), stored)
+                warn(
+                    "portal.book_docs_failed",
+                    patient_id=p["id"],
+                    error=type(exc).__name__,
+                )
+                if isinstance(exc, AppError):
+                    raise
+                raise BadRequest(
+                    "ذخیره مدارک این مراجعه انجام نشد؛ نوبت ثبت نشد. دوباره تلاش کنید.",
+                    code="visit_docs_failed",
+                ) from exc
+    except Exception:
+        visit_docs.discard_upload_names([b["tmp_name"] for b in buffered])
+        raise
+
+    assert appt is not None
     when = scheduling.describe(appt)
 
     # Coming back after a long break: thank them first, so the warm message is the
@@ -464,7 +547,7 @@ async def book(request: Request, payload: dict[str, Any] = Body(default={})) -> 
     from . import cache
 
     cache.purge("admin:appointments")
-    info("portal.booked", appointment_id=appt["id"], sms_sent=sent)
+    info("portal.booked", appointment_id=appt["id"], sms_sent=sent, docs=len(docs))
     return {
         "ok": True,
         "sms_sent": sent,
@@ -473,6 +556,7 @@ async def book(request: Request, payload: dict[str, Any] = Body(default={})) -> 
         "code": appt["public_id"],
         "when": when,
         "cabin": appt["cabin"],
+        "documents": docs,
         "redirect": f"/booking/done?code={appt['public_id']}",
     }
 

@@ -58,7 +58,15 @@ echo "   rollback_script=${SELF}"
 echo "   rollback_guards=${GUARDS_PY}"
 
 ENVNAME="${ENVNAME:-staging}"
-UNIT_NAME="${UNIT_NAME:-asa-physio}"
+# Unit defaults are env-specific so a staging rollback cannot restart production.
+# Staging always forces asa-physio-staging (ignore inherited UNIT_NAME=asa-physio).
+if [[ "$ENVNAME" == "staging" ]]; then
+  UNIT_NAME="asa-physio-staging"
+elif [[ "$ENVNAME" == "production" ]]; then
+  UNIT_NAME="${UNIT_NAME:-asa-physio}"
+else
+  UNIT_NAME="${UNIT_NAME:-asa-physio}"
+fi
 EXPECTED_SCHEMA="${EXPECTED_SCHEMA:-22}"
 FORBID_GIT_SHA="${FORBID_GIT_SHA:-39bfa4d3ca4f9ab62086f66e4f5f6cd619af3635}"
 FORCE_INCOMPATIBLE_ROLLBACK="${FORCE_INCOMPATIBLE_ROLLBACK:-}"
@@ -142,11 +150,46 @@ echo "$TARGET" > CURRENT_RELEASE
 echo "rollback_install_ok=${TARGET}"
 echo "   note: code install verified; health checks follow after restart (separate outcome)"
 
-PORT="${PORT:-8080}"
+if [[ "$ENVNAME" == "staging" ]]; then
+  PORT="${PORT:-8081}"
+  python3 -m ops.staging_isolation check-staging \
+    --cwd "$(pwd -P)" \
+    --db-path "${DB_PATH:-data/asa.db}" \
+    --port "$PORT" \
+    --bind-host "${BIND_HOST:-127.0.0.1}" \
+    --unit-name "$UNIT_NAME" \
+    >/dev/null \
+    || die "staging isolation check failed — refusing rollback restart"
+else
+  PORT="${PORT:-8080}"
+fi
 if [[ "$ENVNAME" == "production" || "${ROLLBACK_SYSTEMD:-}" == "1" ]]; then
   command -v systemctl >/dev/null 2>&1 || die "systemctl required for production rollback"
+  [[ "$UNIT_NAME" != "asa-physio-staging" ]] || die "production rollback cannot use staging unit"
+  [[ "$UNIT_NAME" == "asa-physio" ]] || die "production rollback UNIT_NAME must be asa-physio"
   log "restart via systemctl ($UNIT_NAME)"
   sudo systemctl restart "$UNIT_NAME" || die "systemctl restart $UNIT_NAME failed"
+elif [[ "$ENVNAME" == "staging" ]] \
+  && command -v systemctl >/dev/null 2>&1 \
+  && systemctl cat "asa-physio-staging.service" >/dev/null 2>&1; then
+  [[ "$UNIT_NAME" == "asa-physio-staging" ]] || die "staging rollback cannot restart '$UNIT_NAME' (only asa-physio-staging)"
+  log "restart via systemctl (asa-physio-staging)"
+  # Hard-coded unit name: never interpolate a value that could become asa-physio.
+  sudo systemctl restart asa-physio-staging || die "systemctl restart asa-physio-staging failed"
+elif [[ "$ENVNAME" == "staging" ]]; then
+  # No staging unit: never fall back to root uvicorn.
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "${STAGING_USER:-asa-staging}" >/dev/null 2>&1; then
+      log "restart via sudo -u ${STAGING_USER:-asa-staging} ops/serve.sh (no systemd unit)"
+      sudo -u "${STAGING_USER:-asa-staging}" -H -- "$APP_REPO/ops/serve.sh" restart staging \
+        || die "staging serve restart as ${STAGING_USER:-asa-staging} failed"
+    else
+      die "refusing to start staging uvicorn as root; install asa-physio-staging.service or create user asa-staging"
+    fi
+  else
+    log "restart via ops/serve.sh (staging)"
+    ops/serve.sh restart staging
+  fi
 else
   log "restart via ops/serve.sh ($ENVNAME)"
   ops/serve.sh restart "$ENVNAME"

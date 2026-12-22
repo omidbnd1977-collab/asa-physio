@@ -1900,7 +1900,7 @@ function patientCard(p){
   if(hasPerm('files.manage')){
     const fh=document.createElement('div');
     fh.style.cssText='margin-top:14px;font-size:.8rem;color:var(--teal);font-weight:700';
-    fh.textContent='پرونده‌ی تصویری'; d.appendChild(fh);
+    fh.textContent='مدارک ثبت‌نام اولیه'; d.appendChild(fh);
     const th=document.createElement('div'); th.className='thumbs';
     if(p.mri_file) th.appendChild(thumb('/api/admin/patients/'+p.public_id+'/mri',
                                         'عکس MRI', /\.pdf$/i.test(p.mri_file)));
@@ -1941,6 +1941,33 @@ function patientCard(p){
       if(a.attendance==='coming'){const c=document.createElement('span');
         c.className='pill d-coming';c.textContent='حضور قطعی ✓';r.appendChild(c);}
       d.appendChild(r);
+      if(a.note){
+        const note=document.createElement('div');
+        note.style.cssText='font-size:.78rem;color:var(--muted);margin:4px 0 2px';
+        note.textContent='توضیحات مراجعه: '+a.note;
+        d.appendChild(note);
+      }
+      if(hasPerm('files.manage') && a.documents && a.documents.length){
+        const vh=document.createElement('div');
+        vh.style.cssText='margin:6px 0 4px;font-size:.75rem;color:var(--aqua);font-weight:700';
+        vh.textContent='مدارک این مراجعه ('+fa(a.documents.length)+')';
+        d.appendChild(vh);
+        const vth=document.createElement('div'); vth.className='thumbs';
+        a.documents.forEach(doc=>{
+          if(doc.kind==='mri_link' && doc.mri_link){
+            const l=document.createElement('a');
+            l.href=doc.mri_link; l.target='_blank'; l.rel='noopener';
+            l.className='pill'; l.style.color='var(--teal)';
+            l.textContent='لینک MRI مراجعه';
+            vth.appendChild(l);
+          } else if(doc.has_file && doc.public_id){
+            const label=doc.original_name||'مدرک مراجعه';
+            vth.appendChild(thumb('/api/admin/documents/'+doc.public_id+'/file',
+                                  label, /\.pdf$/i.test(doc.stored_name||'')));
+          }
+        });
+        d.appendChild(vth);
+      }
     });
   }
 

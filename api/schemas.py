@@ -250,11 +250,18 @@ class AppointmentIn(BaseModel):
     slot_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     slot_time: str = Field(pattern=r"^\d{2}:\d{2}$")
     note: str = Field(default="", max_length=500)
+    # Optional per-visit MRI URL (stored only; not downloaded in v1).
+    mri_link: str = Field(default="", max_length=500)
 
     @field_validator("note")
     @classmethod
     def _note(cls, v: str) -> str:
         return clean_text(v, max_len=500)
+
+    @field_validator("mri_link")
+    @classmethod
+    def _mri(cls, v: str) -> str:
+        return PatientRegisterIn._mri(v)
 
 
 class AppointmentMoveIn(BaseModel):

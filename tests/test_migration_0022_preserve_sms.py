@@ -265,7 +265,12 @@ def test_0022_mid_migration_failure_rolls_back_and_keeps_sms(tmp_path: Path, mon
 
 
 def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path: Path):
-    """RC-2 allowlist applies 0018..0022 on a temp DB; no Production paths."""
+    """RC-2 allowlist keeps Production at 0018..0022 / EXPECTED_MIG_COUNT=22.
+
+    With Staging-only 0023 still pending in the tree, ``--only`` must fail closed
+    (same guard as Production pin). After a STAGE-style strip of 0023, allowlist
+    applies exactly through 0022 and never records 0023.
+    """
     import os
     import subprocess
     import sys
@@ -290,31 +295,62 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
         "SMS_PROVIDER": "file",
         "REMINDER_BACKGROUND": "0",
     }
-    proc = subprocess.run(
-        [sys.executable, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
+    allowlist = "0018,0019,0020,0021,0022"
+
+    # 0023 present + pending → refuse; apply nothing (Production pin fail-closed).
+    blocked = subprocess.run(
+        [sys.executable, "-m", "api.db", "--only", allowlist],
         cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
-    assert "0022" in proc.stdout
-
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    assert blocked.returncode != 0
+    blocked_out = blocked.stderr + blocked.stdout
+    assert "outside allowlist" in blocked_out
+    assert "0023" in blocked_out
+    seed_check = sqlite3.connect(str(db_path))
     try:
-        versions = sorted(
-            r["version"] for r in conn.execute("SELECT version FROM schema_migrations")
-        )
-        assert versions[-1] == "0022"
-        assert len(versions) == 22
-        assert "0023" not in versions
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(sms_messages)").fetchall()}
-        assert "live_eligible" in cols
-        status_check = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_messages'"
-        ).fetchone()["sql"]
-        assert "uncertain" in status_check
+        assert seed_check.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 17
     finally:
-        conn.close()
+        seed_check.close()
+
+    # Simulate pin STAGE strip: 0023 not in migrations dir → allowlist can apply.
+    mig_0023 = ROOT / "migrations" / "0023_appointment_documents.sql"
+    assert mig_0023.is_file()
+    parked = tmp_path / "0023_appointment_documents.sql"
+    mig_0023.rename(parked)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "api.db", "--only", allowlist],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "0022" in proc.stdout
+        assert "0023" not in proc.stdout
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            versions = sorted(
+                r["version"] for r in conn.execute("SELECT version FROM schema_migrations")
+            )
+            assert versions[-1] == "0022"
+            assert len(versions) == 22  # EXPECTED_MIG_COUNT
+            assert "0023" not in versions
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(sms_messages)").fetchall()}
+            assert "live_eligible" in cols
+            status_check = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_messages'"
+            ).fetchone()["sql"]
+            assert "uncertain" in status_check
+        finally:
+            conn.close()
+    finally:
+        parked.rename(mig_0023)
+        assert mig_0023.is_file()

@@ -191,6 +191,14 @@ POLICIES: dict[str, TablePolicy] = {
     "session_treatments": TablePolicy(
         select="staff", insert="staff", update="staff", delete="staff"
     ),
+    "appointment_documents": TablePolicy(
+        select="staff",
+        insert="system",
+        update="system",
+        delete="owner",
+        note="Per-visit patient uploads and MRI links. Never overwrite patients.* "
+        "registration fields. Patients only write through the portal service layer.",
+    ),
     # ---- infrastructure --------------------------------------------------
     "idempotency_keys": TablePolicy(
         select="system",

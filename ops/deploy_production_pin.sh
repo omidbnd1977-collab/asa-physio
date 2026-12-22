@@ -355,8 +355,17 @@ log "build static inside stage"
 [[ -f "$STAGE/$MIG_0018" && -f "$STAGE/$MIG_0019" && -f "$STAGE/$MIG_0020" \
    && -f "$STAGE/$MIG_0021" && -f "$STAGE/$MIG_0022" ]] \
   || die "pinned migration files missing from staged APP_SHA tree"
+# 0023_appointment_documents.sql may exist in the git tree for Staging, but RC-2
+# Production pin must never allowlist, stage, or apply it (ALLOWED stays 0018..0022).
+case ",${ALLOWED_MIG_VERSIONS}," in
+  *,0023,*) die "RC-2 pin must not allowlist migration 0023" ;;
+esac
+if [[ -f "$STAGE/migrations/0023_appointment_documents.sql" ]]; then
+  log "note: stripping 0023_appointment_documents.sql from STAGE (Staging-only; not in ALLOWED_MIG_VERSIONS)"
+  rm -f "$STAGE/migrations/0023_appointment_documents.sql"
+fi
 [[ ! -f "$STAGE/migrations/0023_appointment_documents.sql" ]] \
-  || die "RC-2 pin refuses APP tree that contains migration 0023"
+  || die "RC-2 pin STAGE must not contain migration 0023"
 [[ "$(sha_file "$STAGE/$MIG_0018")" == "$CHECKSUM_0018" ]] || die "checksum mismatch: $MIG_0018"
 [[ "$(sha_file "$STAGE/$MIG_0019")" == "$CHECKSUM_0019" ]] || die "checksum mismatch: $MIG_0019"
 [[ "$(sha_file "$STAGE/$MIG_0020")" == "$CHECKSUM_0020" ]] || die "checksum mismatch: $MIG_0020"

@@ -83,6 +83,22 @@ def get_owned_appointment(actor: Actor, public_id: str) -> dict:
     return dict(rows[0])
 
 
+def get_owned_appointment_by_id(actor: Actor, appointment_id: int) -> dict:
+    oid = clinic_owner_id(actor)
+    if oid is None:
+        raise Forbidden("حساب شما به هیچ کلینیکی متصل نیست.")
+    rows = repo.select(
+        SYSTEM,
+        "appointments",
+        where=("id = ? AND patient_id IN (SELECT id FROM patients WHERE owner_id = ?)"),
+        params=[int(appointment_id), oid],
+        limit=1,
+    )
+    if not rows:
+        raise NotFound("این نوبت پیدا نشد.")
+    return dict(rows[0])
+
+
 def assert_patient_row_owned(actor: Actor, patient: dict) -> None:
     oid = clinic_owner_id(actor)
     prow_owner = patient.get("owner_id")
