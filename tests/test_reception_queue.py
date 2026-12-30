@@ -66,7 +66,7 @@ class TestBookingQueue:
 
     def test_secretary_without_reception_cannot_see_unassigned(self, client, clinic):
         oid = clinic["owner_id"]
-        _sec(oid, "sec_no_recv", [perms.MESSAGES_VIEW])
+        _sec(oid, "sec_no_recv", [perms.REQUESTS_MANAGE])
         created = client.post(
             "/api/bookings", json=booking_payload(name="لید مخفی"), headers=idem()
         )
@@ -94,10 +94,10 @@ class TestBookingQueue:
         events = __import__("api.audit", fromlist=["list_for"]).list_for("booking", pid)
         assert any(e["action"] == "booking.owner_assigned" for e in events)
 
-    def test_after_assign_messages_view_sees_lead(self, client, clinic):
+    def test_after_assign_requests_manage_sees_lead(self, client, clinic):
         oid = clinic["owner_id"]
         _sec(oid, "sec_recv2", [perms.RECEPTION_QUEUE])
-        _sec(oid, "sec_msg_only", [perms.MESSAGES_VIEW])
+        _sec(oid, "sec_msg_only", [perms.REQUESTS_MANAGE])
         created = client.post(
             "/api/bookings", json=booking_payload(name="بعد تخصیص"), headers=idem()
         )
@@ -125,7 +125,7 @@ class TestInboundSmsQueue:
 
         oid = clinic["owner_id"]
         _sec(oid, "sec_in_recv", [perms.RECEPTION_QUEUE])
-        _sec(oid, "sec_in_msg", [perms.MESSAGES_VIEW])
+        _sec(oid, "sec_in_msg", [perms.SMS_INBOUND_VIEW])
         reminders.handle_inbound("09121110011", "سلام")
         _login(client, "sec_in_recv", "secretary-iso-12")
         inbound = client.get("/api/admin/sms").json()["inbound"]
@@ -133,7 +133,7 @@ class TestInboundSmsQueue:
         _login(client, "sec_in_msg", "secretary-iso-12")
         inbound2 = client.get("/api/admin/sms").json()["inbound"]
         assert all(r["phone"] != "09121110011" or r.get("owner_id") for r in inbound2)
-        # messages-only secretary must not see unassigned rows
+        # inbound-only secretary must not see unassigned rows
         assert not any(r["phone"] == "09121110011" and r.get("owner_id") is None for r in inbound2)
 
     def test_assign_inbound_to_patient_audited(self, client, clinic):

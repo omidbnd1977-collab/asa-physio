@@ -21,6 +21,7 @@ from . import (
     repo,
     scheduling,
     schemas,
+    security,
     sms,
     staff_users,
 )
@@ -114,9 +115,36 @@ def _patient_map(actor: Actor, ids: list[int]) -> dict[int, dict]:
     return {r["id"]: r for r in rows}
 
 
-def _owned_appts_clause(actor: Actor) -> tuple[str, list[Any]]:
+def _patient_search_clause(q: str) -> tuple[str, list[str]]:
+    """Literal, partial search; normalize Persian/Arabic digits and name variants."""
+    term = security.latinize_digits(schemas.clean_text(q, max_len=80))
+    term = term.translate(str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "\u200c": ""}))
+    term = "".join(term.split())
+    if not term:
+        return "", []
+    digits = term.replace("-", "")
+    if digits and digits.isascii() and digits.isdecimal():
+        # Keep leading zeroes. Full national IDs are exact; partial numbers and
+        # the existing mobile-number search remain supported.
+        if len(digits) == 10:
+            return "(national_id = ? OR instr(phone, ?) > 0)", [digits, digits]
+        return "(instr(national_id, ?) > 0 OR instr(phone, ?) > 0)", [digits, digits]
+    # Ignore spacing and common Arabic spellings in stored names too. instr()
+    # matches literally (percent and underscore never become SQL wildcards).
+    return (
+        "instr(lower(replace(replace(replace(replace(replace(full_name, "
+        "'ي', 'ی'), 'ى', 'ی'), 'ك', 'ک'), '‌', ''), ' ', '')), lower(?)) > 0",
+        [term],
+    )
+
+
+def _owned_appts_clause(actor: Actor, q: str = "") -> tuple[str, list[Any]]:
     ow, params = ownership.owned_patients_where(actor)
-    # ow is a fixed fragment from ownership.owned_patients_where (never user input).
+    search, search_params = _patient_search_clause(q)
+    if search:
+        ow = f"({ow}) AND ({search})"
+        params = [*params, *search_params]
+    # All SQL fragments are fixed; the user-supplied terms are bound values.
     return f"patient_id IN (SELECT id FROM patients WHERE {ow})", list(params)  # noqa: S608
 
 
@@ -131,6 +159,7 @@ async def list_appointments(
     scope: str = "upcoming",
     page: int = 1,
     per_page: int = 50,
+    q: str = "",
 ) -> Any:
     actor = need(staff(request), perms.APPOINTMENTS_VIEW)
     page = max(1, min(page, 200))
@@ -148,12 +177,9 @@ async def list_appointments(
     else:
         where, params = "slot_date >= ? AND status = 'booked'", [today]
 
-    own_sql, own_params = _owned_appts_clause(actor)
+    own_sql, own_params = _owned_appts_clause(actor, q)
     where = f"({where}) AND ({own_sql})"
     params = [*params, *own_params]
-    scope_key = ownership.clinic_owner_id(actor) or 0
-    file_flag = 1 if _can_files(actor) else 0
-    key = f"admin:appointments:{scope_key}:f{file_flag}:{where}:{params}:{page}:{per_page}"
 
     def build() -> dict[str, Any]:
         rows = repo.select(
@@ -176,6 +202,14 @@ async def list_appointments(
             "today_label": to_jalali_long(today),
         }
 
+    # Do not cache name/national-ID searches or include the term in cache keys.
+    if q:
+        response.headers["Cache-Control"] = "private, no-store"
+        return build()
+
+    scope_key = ownership.clinic_owner_id(actor) or 0
+    file_flag = 1 if _can_files(actor) else 0
+    key = f"admin:appointments:{scope_key}:f{file_flag}:{where}:{params}:{page}:{per_page}"
     data = cache.memo(key, 10, build)
     tag = cache.etag_for(data)
     if request.headers.get("if-none-match") == tag:
@@ -183,6 +217,24 @@ async def list_appointments(
     response.headers["ETag"] = tag
     response.headers["Cache-Control"] = "private, max-age=5"
     return data
+
+
+@router.post("/appointments/search")
+async def search_appointments(
+    request: Request,
+    response: Response,
+    q: str = Body(embed=True, min_length=1, max_length=80),
+    scope: str = "all",
+    page: int = 1,
+    per_page: int = 50,
+) -> Any:
+    # Keep search terms out of URL/access logs; this endpoint is read-only.
+    actor = need(staff(request), perms.APPOINTMENTS_VIEW)
+    csrf(request, actor)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_appointments(
+        request, response, scope=scope, page=page, per_page=per_page, q=q
+    )
 
 
 @router.get("/appointments/grid")
@@ -221,7 +273,7 @@ async def grid(request: Request, date: str = "") -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @router.get("/closed-days")
 async def list_closed_days(request: Request) -> dict[str, Any]:
-    owner(request)
+    ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     days = scheduling.open_days()
     labels = {day["date"]: day["label"] for day in days}
     today = now_tehran().date().isoformat()
@@ -244,7 +296,7 @@ async def list_closed_days(request: Request) -> dict[str, Any]:
 async def close_clinic_day(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     csrf(request, actor)
     slot_date = payload.get("date", "")
     reason = payload.get("reason", "")
@@ -286,7 +338,7 @@ async def close_clinic_day(
 
 @router.delete("/closed-days/{slot_date}")
 async def reopen_clinic_day(slot_date: str, request: Request) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     csrf(request, actor)
     try:
         dt.date.fromisoformat(slot_date)
@@ -475,8 +527,10 @@ async def set_status(
     data = schemas.AppointmentStatusIn.model_validate(payload)
     if data.status == "cancelled":
         need(actor, perms.APPOINTMENTS_CANCEL)
+    elif data.status in {"attended", "no_show"}:
+        need(actor, perms.APPOINTMENTS_STATUS)
     else:
-        # Attendance / clinical status changes stay with the clinic owner.
+        # Reopening a completed/cancelled slot is not an ordinary attendance action.
         auth.require(actor, "owner")
     appt = ownership.get_owned_appointment(actor, public_id)
     repo.update(
@@ -531,7 +585,7 @@ async def set_status(
 @router.post("/appointments/{public_id}/remind")
 async def remind(public_id: str, request: Request) -> dict[str, Any]:
     """Send the confirmation request by hand, without waiting for the scheduler."""
-    actor = owner(request)
+    actor = need(staff(request), perms.APPOINTMENTS_REMIND)
     csrf(request, actor)
     appt = ownership.get_owned_appointment(actor, public_id)
     if appt.get("status") != "booked":
@@ -574,16 +628,18 @@ async def remind(public_id: str, request: Request) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @router.get("/patients")
 async def list_patients(
-    request: Request, q: str = "", page: int = 1, per_page: int = 20
+    request: Request, response: Response, q: str = "", page: int = 1, per_page: int = 20
 ) -> dict[str, Any]:
     actor = need(staff(request), perms.PATIENTS_VIEW)
     page = max(1, min(page, 500))
     per_page = max(1, min(per_page, 100))
     ow, oparams = ownership.owned_patients_where(actor)
+    search, search_params = _patient_search_clause(q)
     if q:
-        term = f"%{q.strip()[:40]}%"
-        where = f"({ow}) AND (full_name LIKE ? OR phone LIKE ? OR national_id LIKE ?)"
-        params: list[Any] = [*oparams, term, term, term]
+        response.headers["Cache-Control"] = "private, no-store"
+    if search:
+        where = f"({ow}) AND ({search})"
+        params: list[Any] = [*oparams, *search_params]
     else:
         where, params = ow, list(oparams)
     rows = repo.select(
@@ -631,6 +687,20 @@ async def list_patients(
         "per_page": per_page,
         "total": repo.count(SYSTEM, "patients", where=where, params=params),
     }
+
+
+@router.post("/patients/search")
+async def search_patients(
+    request: Request,
+    response: Response,
+    q: str = Body(embed=True, min_length=1, max_length=80),
+    page: int = 1,
+    per_page: int = 20,
+) -> dict[str, Any]:
+    actor = need(staff(request), perms.PATIENTS_VIEW)
+    csrf(request, actor)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_patients(request, response, q=q, page=page, per_page=per_page)
 
 
 @router.patch("/patients/{public_id}/note")
@@ -750,7 +820,7 @@ async def get_catalog(request: Request) -> dict[str, Any]:
 async def add_body_part(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CATALOG_MANAGE)
     csrf(request, actor)
     data = schemas.CatalogItemIn.model_validate(payload)
     out = clinical.add_catalog_item(actor, "body_parts", data.name, data.category)
@@ -762,7 +832,7 @@ async def add_body_part(
 async def add_treatment(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CATALOG_MANAGE)
     csrf(request, actor)
     data = schemas.CatalogItemIn.model_validate(payload)
     out = clinical.add_catalog_item(actor, "treatments", data.name)
@@ -904,8 +974,14 @@ async def view_mri(public_id: str, request: Request) -> Response:
 # SMS log
 # --------------------------------------------------------------------------
 def _can_open_sms_panel(actor: Actor) -> bool:
-    return (
-        actor.role == "owner" or actor.can(perms.RECEPTION_QUEUE) or actor.can(perms.MESSAGES_VIEW)
+    return any(
+        actor.can(cap)
+        for cap in (
+            perms.RECEPTION_QUEUE,
+            perms.SMS_INBOUND_VIEW,
+            perms.SMS_OUTBOUND_VIEW,
+            perms.SMS_RETRY,
+        )
     )
 
 
@@ -918,10 +994,14 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
     per_page = max(1, min(per_page, 100))
     items: list[dict[str, Any]] = []
     total = 0
-    # Outbound log stays owner-only (clinic-wide operational view).
-    if actor.role == "owner":
+    # A delegated log never includes unrelated or unassigned outbound messages.
+    can_view_out = actor.can(perms.SMS_OUTBOUND_VIEW)
+    can_view_in = actor.can(perms.SMS_INBOUND_VIEW) or ownership.can_manage_reception_queue(actor)
+    if can_view_out:
         ow, oparams = ownership.owned_patients_where(actor)
-        sms_where = f"patient_id IS NULL OR patient_id IN (SELECT id FROM patients WHERE {ow})"  # noqa: S608
+        sms_where = f"patient_id IN (SELECT id FROM patients WHERE {ow})"  # noqa: S608
+        if actor.role == "owner":
+            sms_where = f"patient_id IS NULL OR ({sms_where})"
         rows = repo.select(
             SYSTEM,
             "sms_messages",
@@ -949,15 +1029,17 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
             }
             for r in rows
         ]
-    iw, iparams = ownership.inbound_visible_where(actor)
-    inbound = repo.select(
-        SYSTEM,
-        "sms_inbound",
-        where=iw,
-        params=iparams,
-        order_by="received_at desc",
-        limit=50,
-    )
+    inbound: list[dict[str, Any]] = []
+    if can_view_in:
+        iw, iparams = ownership.inbound_visible_where(actor)
+        inbound = repo.select(
+            SYSTEM,
+            "sms_inbound",
+            where=iw,
+            params=iparams,
+            order_by="received_at desc",
+            limit=50,
+        )
     return {
         "items": items,
         "inbound": [dict(r) for r in inbound],
@@ -965,6 +1047,9 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
         "page": page,
         "per_page": per_page,
         "can_manage_queue": ownership.can_manage_reception_queue(actor),
+        "can_view_inbound": can_view_in,
+        "can_view_outbound": can_view_out,
+        "can_retry": actor.can(perms.SMS_RETRY),
         "provider": __import__("api.config", fromlist=["settings"]).settings.SMS_PROVIDER,
     }
 
@@ -1021,9 +1106,14 @@ async def assign_inbound_sms(
 
 @router.post("/sms/retry")
 async def sms_retry(request: Request) -> dict[str, Any]:
-    actor = owner(request)
+    actor = need(staff(request), perms.SMS_RETRY)
     csrf(request, actor)
-    return sms.retry_failed()
+    if actor.role == "owner":
+        return sms.retry_failed()
+    oid = ownership.clinic_owner_id(actor)
+    if oid is None:
+        raise Forbidden("حساب شما به هیچ کلینیکی متصل نیست.")
+    return sms.retry_failed(owner_id=oid)
 
 
 # --------------------------------------------------------------------------

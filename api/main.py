@@ -477,7 +477,9 @@ async def public_feedback() -> dict[str, Any]:
 
 @app.get("/api/admin/feedback")
 async def list_feedback(request: Request) -> dict[str, Any]:
-    actor = owner(request)
+    from . import permissions as perms
+
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.FEEDBACK_MANAGE)
     items = repo.select(actor, "feedback", order_by="created_at desc", limit=300)
     for item in items:
         item.pop("ip_fp", None)
@@ -488,7 +490,9 @@ async def list_feedback(request: Request) -> dict[str, Any]:
 async def update_feedback(
     public_id: str, request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    from . import permissions as perms
+
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.FEEDBACK_MANAGE)
     auth.check_csrf(actor.session_id or "", request.headers.get("x-csrf-token"))
     published = payload.get("published")
     if published not in (True, False, 0, 1):
@@ -638,9 +642,9 @@ async def list_bookings(
     from .policies import SYSTEM
 
     actor = staff(request)
-    # Assigned leads: messages.view; unassigned queue also needs reception (enforced in WHERE).
+    # Assigned leads: requests.manage; unassigned queue also needs reception (enforced in WHERE).
     if actor.role != "owner" and not (
-        actor.can(perms.MESSAGES_VIEW) or actor.can(perms.RECEPTION_QUEUE)
+        actor.can(perms.REQUESTS_MANAGE) or actor.can(perms.RECEPTION_QUEUE)
     ):
         raise Forbidden("اجازهٔ دسترسی به این بخش را ندارید.")
     page = max(1, min(page, 500))
@@ -661,7 +665,7 @@ async def list_bookings(
         else (
             "queue"
             if ownership.can_manage_reception_queue(actor)
-            else ("msgs" if actor.can(perms.MESSAGES_VIEW) else "none")
+            else ("requests" if actor.can(perms.REQUESTS_MANAGE) else "none")
         )
     )
     key = f"admin:bookings:{scope_key}:{vis_scope}:{status}:{page}:{per_page}"
@@ -719,7 +723,7 @@ async def set_status(
 
     actor = staff(request)
     if actor.role != "owner" and not (
-        actor.can(perms.MESSAGES_VIEW) or actor.can(perms.RECEPTION_QUEUE)
+        actor.can(perms.REQUESTS_MANAGE) or actor.can(perms.RECEPTION_QUEUE)
     ):
         raise Forbidden("اجازهٔ دسترسی به این بخش را ندارید.")
     auth.check_csrf(actor.session_id or "", request.headers.get("x-csrf-token"))
@@ -808,7 +812,7 @@ async def redeliver(public_id: str, request: Request) -> dict[str, Any]:
 
     actor = staff(request)
     if actor.role != "owner" and not (
-        actor.can(perms.MESSAGES_VIEW) or actor.can(perms.RECEPTION_QUEUE)
+        actor.can(perms.REQUESTS_MANAGE) or actor.can(perms.RECEPTION_QUEUE)
     ):
         raise Forbidden("اجازهٔ دسترسی به این بخش را ندارید.")
     auth.check_csrf(actor.session_id or "", request.headers.get("x-csrf-token"))
@@ -830,7 +834,7 @@ async def summarize(public_id: str, request: Request) -> dict[str, Any]:
     from . import permissions as perms
 
     actor = staff(request)
-    if actor.role != "owner" and not actor.can(perms.MESSAGES_VIEW):
+    if actor.role != "owner" and not actor.can(perms.REQUESTS_MANAGE):
         raise Forbidden("اجازهٔ دسترسی به این بخش را ندارید.")
     auth.check_csrf(actor.session_id or "", request.headers.get("x-csrf-token"))
     row = _booking_access(actor, public_id)
@@ -839,7 +843,9 @@ async def summarize(public_id: str, request: Request) -> dict[str, Any]:
 
 @app.get("/api/admin/metrics")
 async def admin_metrics(request: Request, days: int = 30) -> dict[str, Any]:
-    owner(request)
+    from . import permissions as perms
+
+    ownership.require_shared_clinic_permission(staff(request), perms.METRICS_VIEW)
     days = max(1, min(days, 365))
     return cache.memo(
         f"metrics:{days}",
@@ -987,10 +993,17 @@ async def sms_inbound_smsir(request: Request, inbound_token: str) -> dict[str, A
 
 @app.post("/api/admin/reminders/run")
 async def run_reminders(request: Request) -> dict[str, int]:
-    """Manual trigger, so staff never have to wait for the ticker."""
-    actor = owner(request)
+    """Manual trigger; delegated staff may send only their clinic's reminders."""
+    from . import permissions as perms
+
+    actor = auth.require_perm(staff(request), perms.APPOINTMENTS_REMIND)
     auth.check_csrf(actor.session_id or "", request.headers.get("x-csrf-token"))
-    return reminders.run_once()
+    if actor.role == "owner":
+        return reminders.run_once()
+    oid = ownership.clinic_owner_id(actor)
+    if oid is None:
+        raise Forbidden("حساب شما به هیچ کلینیکی متصل نیست.")
+    return reminders.run_once(owner_id=oid)
 
 
 # --------------------------------------------------------------------------

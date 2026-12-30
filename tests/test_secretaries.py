@@ -888,9 +888,14 @@ class TestPermissionMatrixApi:
         self._sec(owner_client, "sec_msg_only", [perms.MESSAGES_VIEW])
         self._as(owner_client, "sec_msg_only")
         assert owner_client.get("/api/admin/messages").status_code == 200
-        sms = owner_client.get("/api/admin/sms")
-        assert sms.status_code == 200
-        # Can list assigned bookings but cannot manage the unowned reception queue.
+        # Patient messages, inbound SMS and website requests are now independent.
+        assert owner_client.get("/api/admin/sms").status_code == 403
+        assert owner_client.get("/api/admin/bookings").status_code == 403
+        _relogin_owner(owner_client)
+        self._sec(owner_client, "sec_req_only", [perms.REQUESTS_MANAGE, perms.SMS_INBOUND_VIEW])
+        self._as(owner_client, "sec_req_only")
+        assert owner_client.get("/api/admin/messages").status_code == 403
+        assert owner_client.get("/api/admin/sms").status_code == 200
         bookings = owner_client.get("/api/admin/bookings")
         assert bookings.status_code == 200
         assert bookings.json().get("can_manage_queue") is False
@@ -1141,10 +1146,10 @@ class TestStaffMedPhoto:
             "/patients/'+p.public_id+'/photo" in html or "/patients/'+p.public_id+'/photo" in html
         )
 
-    def test_owner_me_lists_all_eleven_permissions(self, owner_client):
+    def test_owner_me_lists_all_work_permissions(self, owner_client):
         me = owner_client.get("/api/admin/me").json()
         assert me["role"] == "owner"
-        assert len(me["permission_catalog"]) == 11
+        assert len(me["permission_catalog"]) == len(perms.ALL) == 21
         assert [c["id"] for c in me["permission_catalog"]] == list(perms.ALL)
 
     def test_relgin_keeps_permissions(self, owner_client):

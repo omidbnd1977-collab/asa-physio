@@ -267,6 +267,7 @@ def test_0022_mid_migration_failure_rolls_back_and_keeps_sms(tmp_path: Path, mon
 def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path: Path):
     """RC-2 allowlist applies 0018..0022 on a temp DB; no Production paths."""
     import os
+    import shutil
     import subprocess
     import sys
 
@@ -293,6 +294,27 @@ def test_0022_via_api_db_only_allowlist_stops_before_future_migrations(tmp_path:
     proc = subprocess.run(
         [sys.executable, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
         cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # The current tree contains a newer migration, so the historical pin must
+    # refuse to change anything. Its genuine pinned source still applies 0018..0022.
+    assert proc.returncode != 0
+    assert "pending migrations outside allowlist" in proc.stderr
+    assert "0024" in proc.stderr
+    with sqlite3.connect(str(db_path)) as rejected:
+        assert rejected.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 17
+    pinned = tmp_path / "pinned-0022-source"
+    shutil.copytree(ROOT / "api", pinned / "api")
+    (pinned / "migrations").mkdir()
+    for path in db._files():
+        if path.name[:4] <= "0022":
+            shutil.copy2(path, pinned / "migrations" / path.name)
+    proc = subprocess.run(
+        [sys.executable, "-m", "api.db", "--only", "0018,0019,0020,0021,0022"],
+        cwd=pinned,
         env=env,
         capture_output=True,
         text=True,
