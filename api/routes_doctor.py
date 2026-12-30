@@ -273,7 +273,7 @@ async def grid(request: Request, date: str = "") -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @router.get("/closed-days")
 async def list_closed_days(request: Request) -> dict[str, Any]:
-    owner(request)
+    ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     days = scheduling.open_days()
     labels = {day["date"]: day["label"] for day in days}
     today = now_tehran().date().isoformat()
@@ -296,7 +296,7 @@ async def list_closed_days(request: Request) -> dict[str, Any]:
 async def close_clinic_day(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     csrf(request, actor)
     slot_date = payload.get("date", "")
     reason = payload.get("reason", "")
@@ -338,7 +338,7 @@ async def close_clinic_day(
 
 @router.delete("/closed-days/{slot_date}")
 async def reopen_clinic_day(slot_date: str, request: Request) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CLOSED_DAYS_MANAGE)
     csrf(request, actor)
     try:
         dt.date.fromisoformat(slot_date)
@@ -527,8 +527,10 @@ async def set_status(
     data = schemas.AppointmentStatusIn.model_validate(payload)
     if data.status == "cancelled":
         need(actor, perms.APPOINTMENTS_CANCEL)
+    elif data.status in {"attended", "no_show"}:
+        need(actor, perms.APPOINTMENTS_STATUS)
     else:
-        # Attendance / clinical status changes stay with the clinic owner.
+        # Reopening a completed/cancelled slot is not an ordinary attendance action.
         auth.require(actor, "owner")
     appt = ownership.get_owned_appointment(actor, public_id)
     repo.update(
@@ -583,7 +585,7 @@ async def set_status(
 @router.post("/appointments/{public_id}/remind")
 async def remind(public_id: str, request: Request) -> dict[str, Any]:
     """Send the confirmation request by hand, without waiting for the scheduler."""
-    actor = owner(request)
+    actor = need(staff(request), perms.APPOINTMENTS_REMIND)
     csrf(request, actor)
     appt = ownership.get_owned_appointment(actor, public_id)
     if appt.get("status") != "booked":
@@ -818,7 +820,7 @@ async def get_catalog(request: Request) -> dict[str, Any]:
 async def add_body_part(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CATALOG_MANAGE)
     csrf(request, actor)
     data = schemas.CatalogItemIn.model_validate(payload)
     out = clinical.add_catalog_item(actor, "body_parts", data.name, data.category)
@@ -830,7 +832,7 @@ async def add_body_part(
 async def add_treatment(
     request: Request, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
-    actor = owner(request)
+    actor = ownership.require_shared_clinic_permission(staff(request), perms.CATALOG_MANAGE)
     csrf(request, actor)
     data = schemas.CatalogItemIn.model_validate(payload)
     out = clinical.add_catalog_item(actor, "treatments", data.name)
@@ -972,8 +974,14 @@ async def view_mri(public_id: str, request: Request) -> Response:
 # SMS log
 # --------------------------------------------------------------------------
 def _can_open_sms_panel(actor: Actor) -> bool:
-    return (
-        actor.role == "owner" or actor.can(perms.RECEPTION_QUEUE) or actor.can(perms.MESSAGES_VIEW)
+    return any(
+        actor.can(cap)
+        for cap in (
+            perms.RECEPTION_QUEUE,
+            perms.SMS_INBOUND_VIEW,
+            perms.SMS_OUTBOUND_VIEW,
+            perms.SMS_RETRY,
+        )
     )
 
 
@@ -986,10 +994,14 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
     per_page = max(1, min(per_page, 100))
     items: list[dict[str, Any]] = []
     total = 0
-    # Outbound log stays owner-only (clinic-wide operational view).
-    if actor.role == "owner":
+    # A delegated log never includes unrelated or unassigned outbound messages.
+    can_view_out = actor.can(perms.SMS_OUTBOUND_VIEW)
+    can_view_in = actor.can(perms.SMS_INBOUND_VIEW) or ownership.can_manage_reception_queue(actor)
+    if can_view_out:
         ow, oparams = ownership.owned_patients_where(actor)
-        sms_where = f"patient_id IS NULL OR patient_id IN (SELECT id FROM patients WHERE {ow})"  # noqa: S608
+        sms_where = f"patient_id IN (SELECT id FROM patients WHERE {ow})"  # noqa: S608
+        if actor.role == "owner":
+            sms_where = f"patient_id IS NULL OR ({sms_where})"
         rows = repo.select(
             SYSTEM,
             "sms_messages",
@@ -1017,15 +1029,17 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
             }
             for r in rows
         ]
-    iw, iparams = ownership.inbound_visible_where(actor)
-    inbound = repo.select(
-        SYSTEM,
-        "sms_inbound",
-        where=iw,
-        params=iparams,
-        order_by="received_at desc",
-        limit=50,
-    )
+    inbound: list[dict[str, Any]] = []
+    if can_view_in:
+        iw, iparams = ownership.inbound_visible_where(actor)
+        inbound = repo.select(
+            SYSTEM,
+            "sms_inbound",
+            where=iw,
+            params=iparams,
+            order_by="received_at desc",
+            limit=50,
+        )
     return {
         "items": items,
         "inbound": [dict(r) for r in inbound],
@@ -1033,6 +1047,9 @@ async def sms_log(request: Request, page: int = 1, per_page: int = 30) -> dict[s
         "page": page,
         "per_page": per_page,
         "can_manage_queue": ownership.can_manage_reception_queue(actor),
+        "can_view_inbound": can_view_in,
+        "can_view_outbound": can_view_out,
+        "can_retry": actor.can(perms.SMS_RETRY),
         "provider": __import__("api.config", fromlist=["settings"]).settings.SMS_PROVIDER,
     }
 
@@ -1089,9 +1106,14 @@ async def assign_inbound_sms(
 
 @router.post("/sms/retry")
 async def sms_retry(request: Request) -> dict[str, Any]:
-    actor = owner(request)
+    actor = need(staff(request), perms.SMS_RETRY)
     csrf(request, actor)
-    return sms.retry_failed()
+    if actor.role == "owner":
+        return sms.retry_failed()
+    oid = ownership.clinic_owner_id(actor)
+    if oid is None:
+        raise Forbidden("حساب شما به هیچ کلینیکی متصل نیست.")
+    return sms.retry_failed(owner_id=oid)
 
 
 # --------------------------------------------------------------------------

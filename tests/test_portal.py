@@ -2572,7 +2572,11 @@ class TestWelcomeBack:
 def closure_future_day() -> str:
     from api.jalali import now_tehran
 
-    return (now_tehran().date() + dt.timedelta(days=2)).isoformat()
+    # This test needs an open day; on Wednesdays +2 days is already closed Friday.
+    day = now_tehran().date() + dt.timedelta(days=2)
+    if day.weekday() == 4:
+        day += dt.timedelta(days=1)
+    return day.isoformat()
 
 
 def next_friday() -> str:

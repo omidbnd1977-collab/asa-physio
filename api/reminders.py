@@ -25,17 +25,17 @@ def _now_utc() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def due_appointments(lead_min: int | None = None) -> list[dict]:
+def due_appointments(lead_min: int | None = None, *, owner_id: int | None = None) -> list[dict]:
     """Booked appointments starting within the lead window that have not been asked yet."""
     lead = lead_min if lead_min is not None else settings.REMINDER_LEAD_MIN
     now = now_tehran()
     horizon = now + dt.timedelta(minutes=lead)
-    rows = repo.select(
-        SYSTEM,
-        "appointments",
-        where="status = 'booked' AND confirm_sent_at IS NULL AND slot_date BETWEEN ? AND ?",
-        params=[now.date().isoformat(), horizon.date().isoformat()],
-    )
+    where = "status = 'booked' AND confirm_sent_at IS NULL AND slot_date BETWEEN ? AND ?"
+    params: list[str | int] = [now.date().isoformat(), horizon.date().isoformat()]
+    if owner_id is not None:
+        where += " AND patient_id IN (SELECT id FROM patients WHERE owner_id = ?)"
+        params.append(owner_id)
+    rows = repo.select(SYSTEM, "appointments", where=where, params=params)
     due = []
     for a in rows:
         when = scheduling.slot_datetime(a["slot_date"], a["slot_time"])
@@ -44,15 +44,21 @@ def due_appointments(lead_min: int | None = None) -> list[dict]:
     return due
 
 
-def run_once(lead_min: int | None = None) -> dict[str, int]:
-    """Send every confirmation request that is due. Safe to call repeatedly."""
-    due = due_appointments(lead_min)
+def run_once(lead_min: int | None = None, *, owner_id: int | None = None) -> dict[str, int]:
+    """Send every due confirmation, optionally restricted to one clinic."""
+    due = (
+        due_appointments(lead_min)
+        if owner_id is None
+        else due_appointments(lead_min, owner_id=owner_id)
+    )
     sent = failed = 0
     for a in due:
         p = repo.select(SYSTEM, "patients", where="id = ?", params=[a["patient_id"]], limit=1)
         if not p:
             continue
         patient = p[0]
+        if owner_id is not None and patient.get("owner_id") != owner_id:
+            continue
         # Atomic claim: still booked, never reminded, and the slot we are about to
         # describe has not been moved. Cancel/reschedule between due-scan and here
         # must make this UPDATE change 0 rows so no SMS goes out. Two workers racing

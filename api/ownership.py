@@ -42,6 +42,22 @@ def sole_active_owner_id() -> int | None:
     return None
 
 
+def require_shared_clinic_permission(actor: Actor, permission: str) -> Actor:
+    """Shared site-wide data has no owner_id; never delegate it across clinics."""
+    from . import auth
+
+    auth.require_perm(actor, permission)
+    if actor.role == "staff":
+        oid = clinic_owner_id(actor)
+        if (
+            oid is None
+            or sole_active_owner_id() != oid
+            or repo.count(SYSTEM, "admin_users", where="role = 'owner' AND id != ?", params=[oid])
+        ):
+            raise Forbidden("این بخش مشترک سامانه در حالت چند کلینیک فقط در اختیار پزشک است.")
+    return actor
+
+
 def owned_patients_where(actor: Actor) -> tuple[str, list[Any]]:
     """SQL fragment limiting patients to this actor's clinic. Never includes NULL owner_id."""
     oid = clinic_owner_id(actor)
@@ -111,7 +127,7 @@ def bookings_visible_where(actor: Actor) -> tuple[str, list[Any]]:
         return ("0=1", [])
     if actor.can(perms.RECEPTION_QUEUE):
         return ("owner_id = ? OR owner_id IS NULL", [oid])
-    if actor.can(perms.MESSAGES_VIEW):
+    if actor.can(perms.REQUESTS_MANAGE):
         return ("owner_id = ?", [oid])
     return ("0=1", [])
 

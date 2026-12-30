@@ -980,8 +980,10 @@ def send_now(
     return mid, deliver(mid)
 
 
-def retry_failed(limit: int = 20) -> dict[str, int]:
+def retry_failed(limit: int = 20, *, owner_id: int | None = None) -> dict[str, int]:
     stale = _stale_before()
+    # A NULL scope is reserved for the existing owner/background retry path.
+    params = [owner_id, owner_id]
 
     # A stale in-flight request may have been accepted by the gateway.
     # Freeze it as uncertain; only definite failures are safe to retry.
@@ -991,14 +993,19 @@ def retry_failed(limit: int = 20) -> dict[str, int]:
             " SET status = 'uncertain',"
             " last_error = 'stale sending claim: provider outcome unknown',"
             " updated_at = ?"
-            " WHERE live_eligible = 1 AND status = 'sending' AND updated_at < ?",
-            (_now(), stale),
+            " WHERE live_eligible = 1 AND status = 'sending' AND updated_at < ?"
+            " AND (? IS NULL OR patient_id IN (SELECT id FROM patients WHERE owner_id = ?))",
+            (_now(), stale, *params),
         )
 
     rows = repo.select(
         SYSTEM,
         "sms_messages",
-        where="live_eligible = 1 AND status = 'failed' AND attempts < 10",
+        where=(
+            "live_eligible = 1 AND status = 'failed' AND attempts < 10"
+            " AND (? IS NULL OR patient_id IN (SELECT id FROM patients WHERE owner_id = ?))"
+        ),
+        params=params,
         order_by="created_at",
         limit=limit,
     )

@@ -53,6 +53,14 @@ input:focus,select:focus{outline:2px solid rgba(45,212,191,.5);outline-offset:1p
 .patient-search .btn{flex:none;min-height:44px;white-space:nowrap}
 .list-summary{color:var(--muted);font-size:.78rem;margin:0 0 10px}
 .list-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px}
+/* Permission checkboxes stay readable and individually tappable on phones. */
+.permission-grid{display:grid;gap:9px;margin:10px 0;min-width:0}
+.permission-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-bottom:3px}
+.permission-group{border:1px solid rgba(45,212,191,.24);border-radius:12px;padding:10px;min-width:0}
+.permission-group legend{font-size:.8rem;font-weight:700;color:var(--teal);padding:0 5px}
+.permission-option{display:flex;align-items:center;gap:9px;margin:0;padding:7px 2px;min-height:36px;color:var(--ink);font-size:.82rem;line-height:1.4;cursor:pointer}
+.permission-option input{width:18px;height:18px;min-height:18px;flex:none;accent-color:var(--teal)}
+.permission-group-head{border-bottom:1px solid rgba(45,212,191,.16);color:var(--teal);font-weight:600}
 /* ---- the four states ---- */
 .state{padding:28px 16px;text-align:center;border-radius:13px;font-size:.9rem}
 .state.loading{color:var(--muted)}
@@ -276,12 +284,12 @@ html,body{overflow-x:hidden;max-width:100%}
 
     <div class="tabs" id="tabs">
       <button class="tab on" data-tab="sched" data-need-any="appointments.view,appointments.create,appointments.move,appointments.cancel">🗓 نوبت‌ها</button>
-      <button class="tab" data-tab="closed" data-owner-only="1">🔒 تعطیلات</button>
+      <button class="tab" data-tab="closed" data-need="closed_days.manage">🔒 تعطیلات</button>
       <button class="tab" data-tab="pts" data-need-any="patients.view,patients.create,patients.edit">👤 بیماران</button>
       <button class="tab" data-tab="msg" data-need="messages.view">💬 پیام‌ها<span id="msgTabBadge" class="hidden"></span></button>
-      <button class="tab" data-tab="sms" data-need-any="reception.queue,messages.view">✉️ پیامک‌ها</button>
-      <button class="tab" data-tab="req" data-need-any="messages.view,reception.queue">📨 درخواست‌های سایت</button>
-      <button class="tab" data-tab="feedback" data-owner-only="1">⭐ دیدگاه‌ها</button>
+      <button class="tab" data-tab="sms" data-need-any="reception.queue,sms.inbound.view,sms.outbound.view,sms.retry">✉️ پیامک‌ها</button>
+      <button class="tab" data-tab="req" data-need-any="requests.manage,reception.queue,metrics.view">📨 درخواست‌های سایت</button>
+      <button class="tab" data-tab="feedback" data-need="feedback.manage">⭐ دیدگاه‌ها</button>
       <button class="tab" data-tab="secretaries" data-owner-only="1">👥 مدیریت منشی‌ها</button>
       <button class="tab" data-tab="ops" data-owner-only="1">⚙️ سامانه</button>
     </div>
@@ -465,7 +473,7 @@ html,body{overflow-x:hidden;max-width:100%}
         <div id="sEmpty" class="state empty hidden">هنوز پیامکی ارسال نشده است.</div>
         <div id="sError" class="state error hidden"></div>
         <div id="sList" class="hidden"></div>
-        <h2 style="margin-top:22px">📥 پاسخ‌های دریافتی</h2>
+        <h2 id="smsInHead" style="margin-top:22px">📥 پاسخ‌های دریافتی</h2>
         <div id="sInEmpty" class="state empty">هنوز پاسخی از بیماران دریافت نشده است.</div>
         <div id="sIn" class="hidden"></div>
       </div>
@@ -474,7 +482,7 @@ html,body{overflow-x:hidden;max-width:100%}
     <!-- ============ TAB: site requests ============ -->
     <section data-pane="req" class="hidden">
     <!-- metrics -->
-    <div class="card">
+    <div class="card" id="metricsCard">
       <h2>📈 سنجش نتیجه <span class="muted">— ۳۰ روز گذشته</span></h2>
       <div id="mLoading"><div class="spin"></div><p class="muted" style="text-align:center">
         در حال بارگذاری…</p></div>
@@ -494,7 +502,7 @@ html,body{overflow-x:hidden;max-width:100%}
     </div>
 
     <!-- bookings -->
-    <div class="card">
+    <div class="card" id="requestsCard">
       <h2>🗂 درخواست‌های نوبت
         <select id="filter" style="width:auto;min-height:36px;padding:6px 10px;font-size:.8rem">
           <option value="">همه</option><option value="new">جدید</option>
@@ -539,8 +547,8 @@ html,body{overflow-x:hidden;max-width:100%}
         </div>
         <div id="secStep2" class="hidden">
           <div class="sectitle" style="margin:4px 0 8px">سطح دسترسی</div>
-          <p class="muted" style="font-size:.75rem;margin:0 0 8px">انتخاب مجوز اختیاری است؛ می‌توانید بعداً از ویرایش منشی اضافه کنید.</p>
-          <div id="secPerms" class="chips" style="flex-wrap:wrap"></div>
+          <p class="muted" style="font-size:.75rem;margin:0 0 8px">هر بخش را جداگانه فعال کنید. برای استفاده از دکمه‌های مربوط به بیمار یا نوبت، مجوز مشاهده آن بخش را هم فعال کنید. مدیریت منشی‌ها و سامانه فقط در اختیار پزشک است.</p>
+          <div id="secPerms" class="permission-grid"></div>
         </div>
         <div class="mrow">
           <button class="btn" type="button" id="secBackBtn" hidden>بازگشت</button>
@@ -637,7 +645,7 @@ html,body{overflow-x:hidden;max-width:100%}
     <div>
       <div class="sectitle" style="margin:8px 0">مجوزها <span class="muted" id="secEditPermCount" style="font-weight:400"></span></div>
       <p class="muted" style="font-size:.75rem;margin:0 0 8px">تیک هر مجوز را جداگانه فعال یا غیرفعال کنید؛ پس از ذخیره بلافاصله در API اعمال می‌شود.</p>
-      <div id="secEditPerms" class="chips" style="flex-wrap:wrap;max-height:280px;overflow:auto"></div>
+      <div id="secEditPerms" class="permission-grid" style="max-height:360px;overflow:auto"></div>
     </div>
     <div id="secEditErr" class="state error hidden"></div>
     <div class="mrow">
@@ -767,10 +775,20 @@ const PERM_LABELS = {
   'appointments.create':'ثبت نوبت جدید',
   'appointments.move':'جابه‌جایی نوبت',
   'appointments.cancel':'لغو نوبت',
-  'messages.view':'مشاهده پیام‌ها و درخواست‌های مشاورهٔ تخصیص‌شده',
+  'messages.view':'مشاهده و پاسخ پیام‌های بیماران',
   'reception.queue':'صف پذیرش (پیامک و مشاورهٔ بدون مالک)',
   'clinical.record':'ثبت جلسه درمانی و اطلاعات بالینی',
-  'files.manage':'مشاهده و مدیریت تصاویر و فایل‌های MRI'
+  'files.manage':'مشاهده و مدیریت تصاویر و فایل‌های MRI',
+  'appointments.status':'ثبت انجام جلسه یا عدم مراجعه',
+  'appointments.remind':'ارسال یادآوری نوبت (تکی و سررسیدها)',
+  'closed_days.manage':'مشاهده و مدیریت تعطیلات کلینیک',
+  'feedback.manage':'مشاهده و انتشار دیدگاه‌ها و پیشنهادها',
+  'requests.manage':'مشاهده و پیگیری درخواست‌های سایتِ تخصیص‌یافته',
+  'sms.inbound.view':'مشاهده پیامک‌های دریافتی بیماران',
+  'sms.outbound.view':'مشاهده پیامک‌های ارسال‌شده بیماران',
+  'sms.retry':'تلاش مجدد برای پیامک‌های ناموفق',
+  'catalog.manage':'افزودن موارد به فهرست درمان و نواحی بدن',
+  'metrics.view':'مشاهده آمار و سنجش نتیجه کلینیک' 
 };
 const STAFF_PWD_MIN = 6;
 const OWNER_PWD_MIN = 12;
@@ -829,6 +847,7 @@ function errBox(sel, err, retryFn) {
 
 // ---------- metrics ----------
 async function loadMetrics() {
+  if(!hasPerm('metrics.view')) return;
   show('#mLoading'); hide('#mError'); hide('#mBody');
   const r = await api('/api/admin/metrics?days=30');
   hide('#mLoading');
@@ -855,6 +874,7 @@ const SV = { laser: 'لیزر پرتوان', shockwave: 'شاک ویو', tecar: 
 const DL = { delivered: 'تحویل شد', failed: 'تحویل نشد', pending: 'در صف' };
 
 async function loadBookings() {
+  if(!hasAnyPerm(['requests.manage','reception.queue'])) return;
   show('#bLoading'); hide('#bError'); hide('#bEmpty'); hide('#bList'); hide('#bPager');
   const f = $('#filter').value;
   const r = await api(`/api/admin/bookings?page=${PAGE}&per_page=${PER}` + (f ? `&status=${f}` : ''));
@@ -1001,7 +1021,7 @@ function syncPermCatalog(catalog){
     if (item && item.id) PERM_LABELS[item.id] = item.label || item.id;
   });
 }
-async function boot() {
+async function boot(preferredTab=null) {
   const r = await api('/api/admin/me');
   if (!r.ok) { show('#loginView'); hide('#appView'); return; }
   CSRF = r.data.csrf; ROLE = r.data.role;
@@ -1016,11 +1036,11 @@ async function boot() {
   if ($('#pwdHint')) $('#pwdHint').textContent = 'برای امنیت، گذرواژه فعلی را وارد کنید. گذرواژه جدید باید حداقل '+fa(pmin)+' نویسه باشد.';
   if ($('#newPassword')) $('#newPassword').minLength = pmin;
   if ($('#confirmPassword')) $('#confirmPassword').minLength = pmin;
-  if ($('#remindBtn')) $('#remindBtn').classList.toggle('hidden', ROLE !== 'owner');
+  if ($('#remindBtn')) $('#remindBtn').classList.toggle('hidden', !hasPerm('appointments.remind'));
   hide('#loginView'); show('#appView');
   applyTabVisibility();
   applyPatientsPaneVisibility();
-  showTab(firstVisibleTab());
+  showTab(preferredTab||firstVisibleTab());
   if (hasPerm('messages.view')) pollMsgBadge();
 }
 
@@ -1055,7 +1075,7 @@ $('#passwordForm').addEventListener('submit', async e => {
 });
 $('#logoutBtn').onclick = async () => { await api('/api/admin/logout', { method: 'POST' });
   CSRF = ''; location.reload(); };
-$('#refreshBtn').onclick = () => { const t=document.querySelector('.tab.on:not(.hidden)'); showTab(t?t.dataset.tab:firstVisibleTab()); };
+$('#refreshBtn').onclick = () => { const t=document.querySelector('.tab.on:not(.hidden)'); boot(t?t.dataset.tab:null); };
 $('#filter').onchange = () => { PAGE = 1; loadBookings(); };
 $('#prevBtn').onclick = () => { if (PAGE > 1) { PAGE--; loadBookings(); } };
 $('#nextBtn').onclick = () => { PAGE++; loadBookings(); };
@@ -1069,8 +1089,8 @@ function showTab(name){
   // Staff must never land on owner-only panes just because no other tab matched.
   if (name === 'ops' && ROLE !== 'owner') name = firstVisibleTab();
   if (name === 'secretaries' && ROLE !== 'owner') name = firstVisibleTab();
-  if (name === 'closed' && ROLE !== 'owner') name = firstVisibleTab();
-  if (name === 'feedback' && ROLE !== 'owner') name = firstVisibleTab();
+  if (name === 'closed' && !hasPerm('closed_days.manage')) name = firstVisibleTab();
+  if (name === 'feedback' && !hasPerm('feedback.manage')) name = firstVisibleTab();
   $$('.tab').forEach(t=>t.classList.toggle('on',t.dataset.tab===name));
   $$('[data-pane]').forEach(p=>p.classList.toggle('hidden',p.dataset.pane!==name));
   if(name==='sched'){
@@ -1088,7 +1108,14 @@ function showTab(name){
   if(name==='pts'){ applyPatientsPaneVisibility(); if(hasPerm('patients.view')) loadPatients(); }
   if(name==='msg')   loadMessages();
   if(name==='sms')   loadSms();
-  if(name==='req'){ if(ROLE==='owner') loadMetrics(); loadBookings(); }
+  if(name==='req'){
+    const canMetrics=hasPerm('metrics.view');
+    const canRequests=hasAnyPerm(['requests.manage','reception.queue']);
+    $('#metricsCard').classList.toggle('hidden',!canMetrics);
+    $('#requestsCard').classList.toggle('hidden',!canRequests);
+    if(canMetrics) loadMetrics();
+    if(canRequests) loadBookings();
+  }
   if(name==='feedback') loadFeedback();
   if(name==='secretaries'){ loadSecretaries(); loadOrphanSecretaries(); loadOrphanPatients(); }
   if(name==='ops')   loadOps();
@@ -1096,26 +1123,56 @@ function showTab(name){
 $$('.tab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
 
 // ======================= secretaries =======================
+const PERM_SECTIONS=[
+  ['بیماران',['patients.view','patients.create','patients.edit','files.manage']],
+  ['نوبت‌ها',['appointments.view','appointments.create','appointments.move','appointments.cancel','appointments.status','appointments.remind']],
+  ['پرونده و درمان',['clinical.record','catalog.manage']],
+  ['پیام‌ها و درخواست‌های سایت',['messages.view','requests.manage','reception.queue','metrics.view']],
+  ['پیامک‌ها',['sms.inbound.view','sms.outbound.view','sms.retry']],
+  ['تعطیلات و دیدگاه‌ها',['closed_days.manage','feedback.manage']]
+];
 function renderSecPermChecks(box, selected, cls){
   if(!box) return;
   box.innerHTML='';
-  const klass = cls || 'sec-perm';
-  const ids = Object.keys(PERM_LABELS);
-  ids.forEach(id=>{
-    const lab=document.createElement('label');
-    lab.style.cssText='display:flex;gap:6px;align-items:flex-start;font-size:.82rem;margin:4px 8px 4px 0;line-height:1.45';
-    lab.dataset.perm = id;
-    const cb=document.createElement('input');
-    cb.type='checkbox'; cb.value=id; cb.className=klass;
-    cb.dataset.perm = id;
-    cb.checked = Array.isArray(selected) ? selected.indexOf(id)>=0 : false;
-    cb.style.width='auto'; cb.style.minHeight='auto'; cb.style.marginTop='3px';
-    lab.append(cb, document.createTextNode(PERM_LABELS[id]));
-    box.appendChild(lab);
-  });
-  if ($('#secEditPermCount') && box.id === 'secEditPerms') {
-    $('#secEditPermCount').textContent = '('+fa(ids.length)+' مورد)';
+  const klass=cls||'sec-perm';
+  const ids=Object.keys(PERM_LABELS), groups=[];
+  const known=new Set(PERM_SECTIONS.flatMap(g=>g[1]));
+  const extra=ids.filter(id=>!known.has(id));
+  const sections=extra.length?[...PERM_SECTIONS,['سایر مجوزها',extra]]:PERM_SECTIONS;
+  const toolbar=document.createElement('div');toolbar.className='permission-toolbar';
+  const count=document.createElement('span');count.className='muted';count.setAttribute('aria-live','polite');
+  const all=document.createElement('button');all.type='button';all.className='btn sm';all.textContent='انتخاب همه';
+  const none=document.createElement('button');none.type='button';none.className='btn sm';none.textContent='لغو همه';
+  toolbar.append(all,none,count);box.appendChild(toolbar);
+  const sync=()=>{
+    const checked=box.querySelectorAll('.'+klass+':checked').length;
+    count.textContent=fa(checked)+' از '+fa(ids.length)+' مجوز';
+    all.disabled=checked===ids.length;none.disabled=checked===0;
+    groups.forEach(({head,checks})=>{
+      const n=checks.filter(c=>c.checked).length;
+      head.checked=n===checks.length;head.indeterminate=n>0&&n<checks.length;
+    });
+    if($('#secEditPermCount')&&box.id==='secEditPerms') $('#secEditPermCount').textContent='('+fa(checked)+' از '+fa(ids.length)+')';
+  };
+  for(const [title,keys] of sections){
+    const active=keys.filter(id=>ids.includes(id));if(!active.length)continue;
+    const field=document.createElement('fieldset');field.className='permission-group';
+    const legend=document.createElement('legend');legend.textContent=title;field.appendChild(legend);
+    const label=document.createElement('label');label.className='permission-option permission-group-head';
+    const head=document.createElement('input');head.type='checkbox';label.append(head,document.createTextNode('همه مجوزهای این بخش'));field.appendChild(label);
+    const checks=[];
+    active.forEach(id=>{
+      const lab=document.createElement('label');lab.className='permission-option';lab.dataset.perm=id;
+      const cb=document.createElement('input');cb.type='checkbox';cb.value=id;cb.className=klass;cb.dataset.perm=id;
+      cb.checked=Array.isArray(selected)&&selected.includes(id);cb.addEventListener('change',sync);
+      lab.append(cb,document.createTextNode(PERM_LABELS[id]));field.appendChild(lab);checks.push(cb);
+    });
+    head.addEventListener('change',()=>{checks.forEach(c=>c.checked=head.checked);sync();});
+    groups.push({head,checks});box.appendChild(field);
   }
+  all.onclick=()=>{box.querySelectorAll('.'+klass).forEach(c=>c.checked=true);sync();};
+  none.onclick=()=>{box.querySelectorAll('.'+klass).forEach(c=>c.checked=false);sync();};
+  sync();
 }
 function selectedSecPerms(root, cls){
   const c = cls || 'sec-perm';
@@ -1536,11 +1593,11 @@ function apptRow(a){
   const mk=(txt,fn)=>{const b=document.createElement('button');b.className='btn sm';b.textContent=txt;b.onclick=()=>fn(b);return b;};
   if(a.status==='booked'){
     if(hasPerm('appointments.move')) acts.appendChild(mk('تغییر زمان',b=>openMove(a,b)));
-    if(ROLE==='owner'){
+    if(hasPerm('appointments.status')){
       acts.appendChild(mk('انجام شد',b=>setApptStatus(a.public_id,'attended',b)));
       acts.appendChild(mk('مراجعه نشد',b=>setApptStatus(a.public_id,'no_show',b)));
-      acts.appendChild(mk('ارسال یادآوری',b=>remindOne(a.public_id,b)));
     }
+    if(hasPerm('appointments.remind')) acts.appendChild(mk('ارسال یادآوری',b=>remindOne(a.public_id,b)));
     if(hasPerm('appointments.cancel')) acts.appendChild(mk('لغو + پیامک',b=>setApptStatus(a.public_id,'cancelled',b,true)));
   }
   if(p.public_id){
@@ -1571,7 +1628,7 @@ function setApptStatus(id,status,btn,notify){
       body:{status:status,notify:!!notify}});
     if(!r.ok) return toast(r.error.message,false);
     toast(r.data.sms_sent?'ثبت شد و پیامک رفت':'ثبت شد');
-    loadAppts(); if(ROLE==='owner') loadMetrics();
+    loadAppts(); if(hasPerm('metrics.view')) loadMetrics();
   });
 }
 function remindOne(id,btn){
@@ -1769,7 +1826,7 @@ async function openSession(patient,appt){
   ['sFind','sPlan','sPainB','sPainA','bpNew','txNew'].forEach(i=>$('#'+i).value='');
   $('#sAttend').checked=!!appt; $('#sNotify').checked=false;
   $('#sessErr').classList.add('hidden');
-  const canCatalogWrite = ROLE==='owner';
+  const canCatalogWrite = hasPerm('catalog.manage');
   [['bpCreate','bpNew','bpCat'],['txCreate','txNew']].forEach(ids=>{
     ids.forEach(id=>{ const el=$('#'+id); if(el) el.classList.toggle('hidden', !canCatalogWrite && (id.endsWith('Create')||id.endsWith('New')||id==='bpCat')); });
   });
@@ -2079,11 +2136,12 @@ async function loadSms(){
   if(!r.ok) return errBox('#sError',r.error,loadSms);
   if (typeof r.data.can_manage_queue === 'boolean') CAN_MANAGE_QUEUE = r.data.can_manage_queue;
   $('#smsProv').textContent='کانال: '+r.data.provider;
-  const isOwner = ROLE === 'owner';
-  if ($('#smsOutHead')) $('#smsOutHead').classList.toggle('hidden', !isOwner);
-  if ($('#smsRetry')) $('#smsRetry').classList.toggle('hidden', !isOwner);
+  const canOut=!!r.data.can_view_outbound, canIn=!!r.data.can_view_inbound, canRetry=!!r.data.can_retry;
+  $('#smsOutHead').classList.toggle('hidden', !canOut&&!canRetry);
+  $('#smsRetry').classList.toggle('hidden', !canRetry);
+  $('#smsInHead').classList.toggle('hidden', !canIn);
   const items=r.data.items||[];
-  if(!isOwner){
+  if(!canOut){
     hide('#sList'); hide('#sEmpty');
   } else if(!items.length){ show('#sEmpty'); }
   else{
@@ -2110,7 +2168,8 @@ async function loadSms(){
     show('#sList'); hide('#sEmpty');
   }
   const inb=r.data.inbound||[];
-  if(inb.length){
+  if(!canIn){hide('#sIn');hide('#sInEmpty');}
+  else if(inb.length){
     const box=$('#sIn'); box.innerHTML='';
     const IH={confirmed:'حضور تأیید شد',declined:'اعلام عدم حضور',
               ignored:'نامشخص',unknown_phone:'شماره ناشناس'};
@@ -2177,7 +2236,7 @@ function paintBadge(n){
 }
 
 async function pollMsgBadge(){
-  if(!CSRF) return;
+  if(!CSRF||!hasPerm('messages.view')){paintBadge(0);return;}
   const r=await api('/api/admin/messages/unread');
   if(r.ok) paintBadge(r.data.unread);
 }

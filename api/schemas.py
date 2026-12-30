@@ -485,7 +485,7 @@ class SecretaryCreateIn(BaseModel):
     full_name: str = Field(min_length=3, max_length=80)
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
     password: str = Field(min_length=6, max_length=256)
-    permissions: list[str] = Field(default_factory=list, max_length=20)
+    permissions: list[str] = Field(default_factory=list, max_length=40)
 
     @field_validator("full_name")
     @classmethod
@@ -503,7 +503,7 @@ class SecretaryUpdateIn(BaseModel):
 
     full_name: str | None = Field(default=None, min_length=3, max_length=80)
     is_active: bool | None = None
-    permissions: list[str] | None = Field(default=None, max_length=20)
+    permissions: list[str] | None = Field(default=None, max_length=40)
 
     @field_validator("full_name")
     @classmethod
