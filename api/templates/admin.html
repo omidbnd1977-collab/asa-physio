@@ -47,6 +47,12 @@ label{display:block;font-size:.8rem;color:var(--muted);margin:0 0 6px}
 input,select{width:100%;background:rgba(3,13,26,.75);border:1px solid rgba(45,212,191,.2);
   border-radius:11px;padding:11px 13px;color:var(--ink);font:inherit;min-height:44px}
 input:focus,select:focus{outline:2px solid rgba(45,212,191,.5);outline-offset:1px}
+.patient-search{margin:0 0 14px}
+.patient-search .searchrow{display:flex;align-items:center;gap:8px}
+.patient-search input{flex:1;min-width:0;width:100%}
+.patient-search .btn{flex:none;min-height:44px;white-space:nowrap}
+.list-summary{color:var(--muted);font-size:.78rem;margin:0 0 10px}
+.list-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px}
 /* ---- the four states ---- */
 .state{padding:28px 16px;text-align:center;border-radius:13px;font-size:.9rem}
 .state.loading{color:var(--muted)}
@@ -292,6 +298,15 @@ html,body{overflow-x:hidden;max-width:100%}
           </select>
           <button class="btn sm" id="remindBtn">ارسال یادآوری‌های سررسیده</button>
         </h2>
+        <div class="patient-search" id="aSearch">
+          <label for="aq">جست‌وجوی نوبت بیمار</label>
+          <div class="searchrow">
+            <input id="aq" type="search" placeholder="نام، نام خانوادگی، کد ملی یا تلفن" maxlength="80"
+                   autocomplete="off" spellcheck="false" dir="auto">
+            <button type="button" id="aClear" class="btn sm" disabled>پاک کردن</button>
+          </div>
+        </div>
+        <div class="list-summary hidden" id="aSummary" role="status" aria-live="polite"></div>
         <div id="aLoading"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
         <div id="aEmpty" class="state empty hidden">
           هنوز نوبتی ثبت نشده است.
@@ -299,6 +314,11 @@ html,body{overflow-x:hidden;max-width:100%}
         </div>
         <div id="aError" class="state error hidden"></div>
         <div id="aList" class="hidden"></div>
+        <div id="aPager" class="list-pager hidden">
+          <button type="button" class="btn sm" id="aPrev">قبلی</button>
+          <span class="muted" id="aPage"></span>
+          <button type="button" class="btn sm" id="aNext">بعدی</button>
+        </div>
       </div>
     </section>
 
@@ -371,10 +391,16 @@ html,body{overflow-x:hidden;max-width:100%}
         </form>
       </div>
       <div class="card" id="patListCard" style="margin-top:16px">
-        <h2>👤 پرونده‌ی بیماران
-          <input id="pq" placeholder="جست‌وجوی نام، تلفن یا کد ملی"
-                 style="width:auto;flex:1;min-width:160px;min-height:36px;padding:7px 11px;font-size:.8rem">
-        </h2>
+        <h2>👤 پرونده‌ی بیماران</h2>
+        <div class="patient-search" id="pSearch">
+          <label for="pq">جست‌وجوی بیمار</label>
+          <div class="searchrow">
+            <input id="pq" type="search" placeholder="نام، نام خانوادگی، کد ملی یا تلفن" maxlength="80"
+                   autocomplete="off" spellcheck="false" dir="auto">
+            <button type="button" id="pClear" class="btn sm" disabled>پاک کردن</button>
+          </div>
+        </div>
+        <div class="list-summary hidden" id="pSummary" role="status" aria-live="polite"></div>
         <div id="pLoading"><div class="skel"></div><div class="skel"></div></div>
         <div id="pEmpty" class="state empty hidden">
           هنوز بیماری ثبت‌نام نکرده است.
@@ -382,6 +408,11 @@ html,body{overflow-x:hidden;max-width:100%}
         </div>
         <div id="pError" class="state error hidden"></div>
         <div id="pList" class="hidden"></div>
+        <div id="pPager" class="list-pager hidden">
+          <button type="button" class="btn sm" id="pPrev">قبلی</button>
+          <span class="muted" id="pPage"></span>
+          <button type="button" class="btn sm" id="pNext">بعدی</button>
+        </div>
         <div id="pNoView" class="state empty hidden">
           مجوز مشاهده فهرست بیماران را ندارید.
           <span class="sub">اگر مجوز «ثبت بیمار جدید» دارید، از فرم بالا استفاده کنید.</span>
@@ -954,10 +985,10 @@ function applyPatientsPaneVisibility(){
   }
   if ($('#patListCard')) {
     // Keep card for messaging when create-only; hide search/list guts without view.
-    if ($('#pq')) $('#pq').classList.toggle('hidden', !canView);
+    if ($('#pSearch')) $('#pSearch').classList.toggle('hidden', !canView);
     if ($('#pLoading')) $('#pLoading').classList.toggle('hidden', !canView);
     if (!canView) {
-      hide('#pList'); hide('#pEmpty'); hide('#pError');
+      hide('#pList'); hide('#pEmpty'); hide('#pError'); hide('#pSummary'); hide('#pPager');
       if ($('#pNoView')) show('#pNoView');
     } else if ($('#pNoView')) hide('#pNoView');
   }
@@ -1043,10 +1074,13 @@ function showTab(name){
   $$('.tab').forEach(t=>t.classList.toggle('on',t.dataset.tab===name));
   $$('[data-pane]').forEach(p=>p.classList.toggle('hidden',p.dataset.pane!==name));
   if(name==='sched'){
-    if(hasPerm('appointments.view')) loadAppts();
+    const canView=hasPerm('appointments.view');
+    $('#aSearch').classList.toggle('hidden', !canView);
+    $('#scope').disabled=!canView;
+    if(canView) loadAppts();
     else {
       const list=$('#aList'); if(list){ list.innerHTML=''; hide('#aList'); }
-      hide('#aLoading'); hide('#aError');
+      hide('#aLoading'); hide('#aError'); hide('#aSummary'); hide('#aPager');
       const empty=$('#aEmpty'); if(empty){ empty.textContent='مجوز مشاهده نوبت‌ها را ندارید.'; show('#aEmpty'); }
     }
   }
@@ -1412,13 +1446,52 @@ $('#closeDayBtn').onclick=async function(){
 const AST={booked:'ثبت‌شده',attended:'انجام شد',cancelled:'لغو شد',no_show:'مراجعه نشد'};
 const ATT={unknown:'تأیید نشده',coming:'حضور قطعی ✓',not_coming:'عدم حضور'};
 
+// Search on the server, before pagination, and keep personal identifiers out of URLs.
+let apptPage=1, patPage=1, apptRequest=0, patRequest=0, apptScopeBeforeSearch=null;
+function renderListPager(prefix,data,query){
+  const total=Number(data.total)||0, page=Number(data.page)||1, per=Number(data.per_page)||1;
+  const pages=Math.max(1,Math.ceil(total/per));
+  $('#'+prefix+'Summary').textContent=(query?'نتیجه جست‌وجو: ':'تعداد: ')+fa(total);
+  show('#'+prefix+'Summary');
+  $('#'+prefix+'Page').textContent='صفحه '+fa(page)+' از '+fa(pages);
+  $('#'+prefix+'Prev').disabled=page<=1;
+  $('#'+prefix+'Next').disabled=page>=pages;
+  $('#'+prefix+'Pager').classList.toggle('hidden', pages<=1);
+}
+function listEmpty(prefix,query,normal){
+  $('#'+prefix+'Empty').textContent=query?'نتیجه‌ای با این مشخصات یافت نشد.':normal;
+  show('#'+prefix+'Empty');
+}
+function bindPatientSearch(input,clear,onChange,load){
+  let timer=null;
+  const field=$(input), clearButton=$(clear);
+  function changed(immediate){
+    clearTimeout(timer);
+    clearButton.disabled=!field.value;
+    onChange(field.value.trim());
+    if(immediate) load();
+    else timer=setTimeout(load,300);
+  }
+  field.addEventListener('input',()=>changed(false));
+  field.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();changed(true);}});
+  clearButton.addEventListener('click',()=>{field.value='';changed(true);field.focus();});
+}
+
 async function loadAppts(){
-  show('#aLoading'); hide('#aError'); hide('#aEmpty'); hide('#aList');
-  const r=await api('/api/admin/appointments?scope='+$('#scope').value+'&per_page=100');
+  if(!hasPerm('appointments.view')) return;
+  const requestId=++apptRequest;
+  const q=$('#aq').value.trim();
+  const params='?scope='+encodeURIComponent($('#scope').value)+'&per_page=100&page='+apptPage;
+  show('#aLoading'); hide('#aError'); hide('#aEmpty'); hide('#aList'); hide('#aSummary'); hide('#aPager');
+  const r=await (q ? api('/api/admin/appointments/search'+params,{method:'POST',body:{q},cache:'no-store'})
+                   : api('/api/admin/appointments'+params));
+  if(requestId!==apptRequest) return;
   hide('#aLoading');
   if(!r.ok) return errBox('#aError',r.error,loadAppts);
   const items=r.data.items||[];
-  if(!items.length){ show('#aEmpty'); return; }
+  if(!items.length && apptPage>1){apptPage=1;return loadAppts();}
+  renderListPager('a',r.data,q);
+  if(!items.length){ listEmpty('a',q,'در این بازه زمانی نوبتی ثبت نشده است.'); return; }
   const list=$('#aList'); list.innerHTML='';
   let lastDay=null;
   for(const a of items){
@@ -1508,7 +1581,16 @@ function remindOne(id,btn){
     loadAppts();
   });
 }
-$('#scope').onchange=loadAppts;
+$('#scope').onchange=()=>{apptPage=1;loadAppts();};
+bindPatientSearch('#aq','#aClear',q=>{
+  if(!hasPerm('appointments.view'))return;
+  // A patient may only have past appointments: search all dates on first entry.
+  if(q && apptScopeBeforeSearch===null){apptScopeBeforeSearch=$('#scope').value;$('#scope').value='all';}
+  if(!q && apptScopeBeforeSearch!==null){$('#scope').value=apptScopeBeforeSearch;apptScopeBeforeSearch=null;}
+  apptPage=1;apptRequest++;
+},loadAppts);
+$('#aPrev').onclick=()=>{if(apptPage>1){apptPage--;loadAppts();}};
+$('#aNext').onclick=()=>{apptPage++;loadAppts();};
 $('#remindBtn').onclick=async function(){
   await withBtn(this,'در حال ارسال…',async()=>{
     const r=await api('/api/admin/reminders/run',{method:'POST'});
@@ -1799,14 +1881,20 @@ async function loadPatients(){
     applyPatientsPaneVisibility();
     return;
   }
+  const requestId=++patRequest;
   hide('#pNoView');
-  show('#pLoading'); hide('#pError'); hide('#pEmpty'); hide('#pList');
+  show('#pLoading'); hide('#pError'); hide('#pEmpty'); hide('#pList'); hide('#pSummary'); hide('#pPager');
   const q=$('#pq').value.trim();
-  const r=await api('/api/admin/patients?per_page=50'+(q?'&q='+encodeURIComponent(q):''));
+  const params='?per_page=50&page='+patPage;
+  const r=await (q ? api('/api/admin/patients/search'+params,{method:'POST',body:{q},cache:'no-store'})
+                   : api('/api/admin/patients'+params));
+  if(requestId!==patRequest) return;
   hide('#pLoading');
   if(!r.ok) return errBox('#pError',r.error,loadPatients);
   const items=r.data.items||[];
-  if(!items.length){ show('#pEmpty'); return; }
+  if(!items.length && patPage>1){patPage=1;return loadPatients();}
+  renderListPager('p',r.data,q);
+  if(!items.length){ listEmpty('p',q,'هنوز بیماری ثبت‌نام نکرده است.'); return; }
   const box=$('#pList'); box.innerHTML='';
   items.forEach(p=>box.appendChild(patientCard(p)));
   show('#pList');
@@ -1975,8 +2063,9 @@ function patientCard(p){
   if(acts.childNodes.length) d.appendChild(acts);
   return d;
 }
-let pqT=null;
-$('#pq').oninput=()=>{clearTimeout(pqT);pqT=setTimeout(loadPatients,400);};
+bindPatientSearch('#pq','#pClear',()=>{patPage=1;patRequest++;},loadPatients);
+$('#pPrev').onclick=()=>{if(patPage>1){patPage--;loadPatients();}};
+$('#pNext').onclick=()=>{patPage++;loadPatients();};
 
 // ======================= sms =======================
 const SKIND={registered:'ثبت‌نام',booked:'ثبت نوبت',rescheduled:'تغییر نوبت',

@@ -21,6 +21,7 @@ from . import (
     repo,
     scheduling,
     schemas,
+    security,
     sms,
     staff_users,
 )
@@ -114,9 +115,36 @@ def _patient_map(actor: Actor, ids: list[int]) -> dict[int, dict]:
     return {r["id"]: r for r in rows}
 
 
-def _owned_appts_clause(actor: Actor) -> tuple[str, list[Any]]:
+def _patient_search_clause(q: str) -> tuple[str, list[str]]:
+    """Literal, partial search; normalize Persian/Arabic digits and name variants."""
+    term = security.latinize_digits(schemas.clean_text(q, max_len=80))
+    term = term.translate(str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "\u200c": ""}))
+    term = "".join(term.split())
+    if not term:
+        return "", []
+    digits = term.replace("-", "")
+    if digits and digits.isascii() and digits.isdecimal():
+        # Keep leading zeroes. Full national IDs are exact; partial numbers and
+        # the existing mobile-number search remain supported.
+        if len(digits) == 10:
+            return "(national_id = ? OR instr(phone, ?) > 0)", [digits, digits]
+        return "(instr(national_id, ?) > 0 OR instr(phone, ?) > 0)", [digits, digits]
+    # Ignore spacing and common Arabic spellings in stored names too. instr()
+    # matches literally (percent and underscore never become SQL wildcards).
+    return (
+        "instr(lower(replace(replace(replace(replace(replace(full_name, "
+        "'ي', 'ی'), 'ى', 'ی'), 'ك', 'ک'), '‌', ''), ' ', '')), lower(?)) > 0",
+        [term],
+    )
+
+
+def _owned_appts_clause(actor: Actor, q: str = "") -> tuple[str, list[Any]]:
     ow, params = ownership.owned_patients_where(actor)
-    # ow is a fixed fragment from ownership.owned_patients_where (never user input).
+    search, search_params = _patient_search_clause(q)
+    if search:
+        ow = f"({ow}) AND ({search})"
+        params = [*params, *search_params]
+    # All SQL fragments are fixed; the user-supplied terms are bound values.
     return f"patient_id IN (SELECT id FROM patients WHERE {ow})", list(params)  # noqa: S608
 
 
@@ -131,6 +159,7 @@ async def list_appointments(
     scope: str = "upcoming",
     page: int = 1,
     per_page: int = 50,
+    q: str = "",
 ) -> Any:
     actor = need(staff(request), perms.APPOINTMENTS_VIEW)
     page = max(1, min(page, 200))
@@ -148,12 +177,9 @@ async def list_appointments(
     else:
         where, params = "slot_date >= ? AND status = 'booked'", [today]
 
-    own_sql, own_params = _owned_appts_clause(actor)
+    own_sql, own_params = _owned_appts_clause(actor, q)
     where = f"({where}) AND ({own_sql})"
     params = [*params, *own_params]
-    scope_key = ownership.clinic_owner_id(actor) or 0
-    file_flag = 1 if _can_files(actor) else 0
-    key = f"admin:appointments:{scope_key}:f{file_flag}:{where}:{params}:{page}:{per_page}"
 
     def build() -> dict[str, Any]:
         rows = repo.select(
@@ -176,6 +202,14 @@ async def list_appointments(
             "today_label": to_jalali_long(today),
         }
 
+    # Do not cache name/national-ID searches or include the term in cache keys.
+    if q:
+        response.headers["Cache-Control"] = "private, no-store"
+        return build()
+
+    scope_key = ownership.clinic_owner_id(actor) or 0
+    file_flag = 1 if _can_files(actor) else 0
+    key = f"admin:appointments:{scope_key}:f{file_flag}:{where}:{params}:{page}:{per_page}"
     data = cache.memo(key, 10, build)
     tag = cache.etag_for(data)
     if request.headers.get("if-none-match") == tag:
@@ -183,6 +217,24 @@ async def list_appointments(
     response.headers["ETag"] = tag
     response.headers["Cache-Control"] = "private, max-age=5"
     return data
+
+
+@router.post("/appointments/search")
+async def search_appointments(
+    request: Request,
+    response: Response,
+    q: str = Body(embed=True, min_length=1, max_length=80),
+    scope: str = "all",
+    page: int = 1,
+    per_page: int = 50,
+) -> Any:
+    # Keep search terms out of URL/access logs; this endpoint is read-only.
+    actor = need(staff(request), perms.APPOINTMENTS_VIEW)
+    csrf(request, actor)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_appointments(
+        request, response, scope=scope, page=page, per_page=per_page, q=q
+    )
 
 
 @router.get("/appointments/grid")
@@ -574,16 +626,18 @@ async def remind(public_id: str, request: Request) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @router.get("/patients")
 async def list_patients(
-    request: Request, q: str = "", page: int = 1, per_page: int = 20
+    request: Request, response: Response, q: str = "", page: int = 1, per_page: int = 20
 ) -> dict[str, Any]:
     actor = need(staff(request), perms.PATIENTS_VIEW)
     page = max(1, min(page, 500))
     per_page = max(1, min(per_page, 100))
     ow, oparams = ownership.owned_patients_where(actor)
+    search, search_params = _patient_search_clause(q)
     if q:
-        term = f"%{q.strip()[:40]}%"
-        where = f"({ow}) AND (full_name LIKE ? OR phone LIKE ? OR national_id LIKE ?)"
-        params: list[Any] = [*oparams, term, term, term]
+        response.headers["Cache-Control"] = "private, no-store"
+    if search:
+        where = f"({ow}) AND ({search})"
+        params: list[Any] = [*oparams, *search_params]
     else:
         where, params = ow, list(oparams)
     rows = repo.select(
@@ -631,6 +685,20 @@ async def list_patients(
         "per_page": per_page,
         "total": repo.count(SYSTEM, "patients", where=where, params=params),
     }
+
+
+@router.post("/patients/search")
+async def search_patients(
+    request: Request,
+    response: Response,
+    q: str = Body(embed=True, min_length=1, max_length=80),
+    page: int = 1,
+    per_page: int = 20,
+) -> dict[str, Any]:
+    actor = need(staff(request), perms.PATIENTS_VIEW)
+    csrf(request, actor)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_patients(request, response, q=q, page=page, per_page=per_page)
 
 
 @router.patch("/patients/{public_id}/note")
